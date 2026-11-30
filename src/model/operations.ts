@@ -1,7 +1,5 @@
 import {
   Channel,
-  Clip,
-  CURRENT_FORMAT_VERSION,
   EffectSlot,
   EffectType,
   EFFECT_DEFINITIONS,
@@ -10,13 +8,10 @@ import {
   Note,
   Pattern,
   Project,
-  ROOT_PITCH,
-  TICKS_PER_BAR,
-  TICKS_PER_STEP,
-  clampTempo,
   defaultInstrumentPitch,
   patternLengthTicks,
 } from './types';
+import { parseJbeatString, serializeJbeatWithSamples } from './jbeatCodec';
 
 let noteCounter = 1;
 export function createNoteId(): string {
@@ -431,84 +426,9 @@ export const CHORD_STAMPS: { id: string; label: string; intervals: number[] }[] 
 ];
 
 export function serializeJbeat(project: Project): string {
-  return JSON.stringify(
-    {
-      ...project,
-      formatVersion: CURRENT_FORMAT_VERSION,
-      exportedAt: new Date().toISOString(),
-      generator: 'Jeang-Beat 3.0 Web Studio',
-    },
-    null,
-    2
-  );
+  return serializeJbeatWithSamples(project);
 }
 
 export function parseJbeat(raw: string): Project {
-  const parsed = JSON.parse(raw);
-  if (!parsed || typeof parsed !== 'object') {
-    throw new Error('Invalid .jbeat JSON file.');
-  }
-  if (!Array.isArray(parsed.channels) || !Array.isArray(parsed.patterns)) {
-    throw new Error('Missing channels or patterns in .jbeat project.');
-  }
-  // Ensure every note has a stable string ID and mixer/song exist
-  const patterns: Pattern[] = parsed.patterns.map((p: any, idx: number) => {
-    const notes: Record<number, Note[]> = {};
-    if (p.notes && typeof p.notes === 'object') {
-      for (const [cid, arr] of Object.entries(p.notes)) {
-        if (Array.isArray(arr)) {
-          notes[Number(cid)] = arr.map((n: any) => ({
-            id: typeof n.id === 'string' ? n.id : createNoteId(),
-            startTick: Number(n.startTick ?? 0),
-            durationTicks: Math.max(6, Number(n.durationTicks ?? TICKS_PER_STEP)),
-            pitch: Number(n.pitch ?? ROOT_PITCH),
-            velocity: Math.max(1, Math.min(127, Number(n.velocity ?? 100))),
-            pan: Number(n.pan ?? 0),
-            finePitch: Number(n.finePitch ?? 0),
-            slide: Boolean(n.slide),
-          }));
-        }
-      }
-    }
-    return {
-      id: Number(p.id ?? idx + 10),
-      name: String(p.name ?? `Pattern ${idx + 1}`),
-      color: Number(p.color ?? idx % 8),
-      lengthSteps: Math.max(4, Number(p.lengthSteps ?? 16)),
-      stepTicks: Number(p.stepTicks ?? TICKS_PER_STEP),
-      notes,
-    };
-  });
-
-  const clips: Clip[] = Array.isArray(parsed.song?.clips) ? parsed.song.clips : [
-    {
-      type: 'pattern',
-      id: 20,
-      trackId: 1,
-      startTick: 0,
-      lengthTicks: TICKS_PER_BAR * 4,
-      patternId: patterns[0]?.id ?? 10,
-      muted: false,
-    },
-  ];
-
-  return {
-    formatVersion: CURRENT_FORMAT_VERSION,
-    name: String(parsed.name ?? 'Imported Beat'),
-    tempo: clampTempo(Number(parsed.tempo ?? 140)),
-    swing: Math.max(0, Math.min(0.75, Number(parsed.swing ?? 0))),
-    scale: parsed.scale ?? { root: 0, scale: 'MINOR' },
-    channels: parsed.channels,
-    patterns,
-    currentPatternId: Number(parsed.currentPatternId ?? patterns[0]?.id ?? 10),
-    mixer: parsed.mixer,
-    song: {
-      tracks: parsed.song?.tracks ?? [],
-      clips,
-      loopStart: Number(parsed.song?.loopStart ?? -1),
-      loopEnd: Number(parsed.song?.loopEnd ?? -1),
-    },
-    samples: Array.isArray(parsed.samples) ? parsed.samples : [],
-    nextId: Math.max(200, Number(parsed.nextId ?? 200)),
-  };
+  return parseJbeatString(raw).project;
 }

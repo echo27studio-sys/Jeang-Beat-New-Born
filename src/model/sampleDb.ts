@@ -3,7 +3,13 @@
  */
 
 const DB_NAME = 'jeang_beat_samples_v3';
+const DB_VERSION = 2;
 const STORE_NAME = 'audio_files';
+const NAME_INDEX_STORE = 'audio_name_index';
+
+function normalizeNameKey(name: string): string {
+  return name.replace(/\\/g, '/').split('/').pop()!.replace(/\.[^.]+$/, '').trim().toLowerCase();
+}
 
 function openSampleDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -11,11 +17,14 @@ function openSampleDb(): Promise<IDBDatabase> {
       reject(new Error('IndexedDB unavailable'));
       return;
     }
-    const req = indexedDB.open(DB_NAME, 1);
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(STORE_NAME)) {
         db.createObjectStore(STORE_NAME);
+      }
+      if (!db.objectStoreNames.contains(NAME_INDEX_STORE)) {
+        db.createObjectStore(NAME_INDEX_STORE);
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -23,12 +32,25 @@ function openSampleDb(): Promise<IDBDatabase> {
   });
 }
 
-export async function saveSampleBufferToDb(id: string, data: ArrayBuffer): Promise<void> {
+export async function saveSampleBufferToDb(
+  id: string,
+  data: ArrayBuffer,
+  sampleName?: string
+): Promise<void> {
   try {
     const db = await openSampleDb();
+    const stores = db.objectStoreNames.contains(NAME_INDEX_STORE)
+      ? [STORE_NAME, NAME_INDEX_STORE]
+      : [STORE_NAME];
     await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const tx = db.transaction(stores, 'readwrite');
       tx.objectStore(STORE_NAME).put(data.slice(0), id);
+      if (sampleName && db.objectStoreNames.contains(NAME_INDEX_STORE)) {
+        const key = normalizeNameKey(sampleName);
+        if (key) {
+          tx.objectStore(NAME_INDEX_STORE).put(id, key);
+        }
+      }
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
@@ -46,6 +68,25 @@ export async function loadSampleBufferFromDb(id: string): Promise<ArrayBuffer | 
       req.onsuccess = () => resolve((req.result as ArrayBuffer | undefined) ?? null);
       req.onerror = () => reject(req.error);
     });
+  } catch {
+    return null;
+  }
+}
+
+export async function findSampleBufferByNameInDb(sampleName: string): Promise<ArrayBuffer | null> {
+  const key = normalizeNameKey(sampleName);
+  if (!key) return null;
+  try {
+    const db = await openSampleDb();
+    if (!db.objectStoreNames.contains(NAME_INDEX_STORE)) return null;
+    const mappedId = await new Promise<string | null>((resolve, reject) => {
+      const tx = db.transaction(NAME_INDEX_STORE, 'readonly');
+      const req = tx.objectStore(NAME_INDEX_STORE).get(key);
+      req.onsuccess = () => resolve((req.result as string | undefined) ?? null);
+      req.onerror = () => reject(req.error);
+    });
+    if (!mappedId) return null;
+    return await loadSampleBufferFromDb(mappedId);
   } catch {
     return null;
   }

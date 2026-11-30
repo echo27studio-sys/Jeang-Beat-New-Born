@@ -28,12 +28,21 @@ import {
   updatePatternNotes,
 } from '../model/operations';
 import {
+  normalizeSampleLookupKey,
+  parseJbeatFile,
+  serializeJbeatWithSamples,
+} from '../model/jbeatCodec';
+import {
+  arrayBufferToBase64,
   deleteSampleBuffersFromDb,
+  encodeAudioBufferToWav,
   extractPeaksFromAudioBuffer,
+  findSampleBufferByNameInDb,
   loadSampleBufferFromDb,
   parseFileBpmAndKey,
   saveSampleBufferToDb,
 } from '../model/sampleDb';
+import { saveOrShareFile } from '../model/platformExport';
 import { audioEngine } from '../audio/audioEngine';
 
 const AUTOSAVE_KEY = 'jeang_beat_3_autosave_v1';
@@ -164,16 +173,20 @@ export function useStudioStore() {
     setToast({ id, text, tone });
     window.setTimeout(() => {
       setToast((curr) => (curr?.id === id ? null : curr));
-    }, 3000);
+    }, tone === 'error' ? 5500 : 3000);
   }, []);
 
-  // Hydrate uploaded samples from IndexedDB on mount
+  // Hydrate uploaded samples from IndexedDB on mount and whenever project.samples changes
+  const samplesSig = project.samples.map((s) => s.id).join('|');
   useEffect(() => {
     let active = true;
     (async () => {
       for (const sample of projectRef.current.samples) {
         if (audioEngine.hasSampleBuffer(sample.id)) continue;
-        const buf = await loadSampleBufferFromDb(sample.id);
+        let buf = await loadSampleBufferFromDb(sample.id);
+        if (!buf && sample.name) {
+          buf = await findSampleBufferByNameInDb(sample.name);
+        }
         if (buf && active) {
           try {
             await audioEngine.decodeAndRegisterSample(sample.id, buf);
@@ -186,7 +199,7 @@ export function useStudioStore() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [samplesSig]);
 
   // Sync project to Web Audio Engine (smooth live param updates unless FX topology changes) & debounced autosave
   useEffect(() => {
@@ -436,6 +449,22 @@ export function useStudioStore() {
         setImportProgress({ done: 0, total: audioItems.length, label: primaryLabel });
       }
 
+      // Track any existing project samples missing audio buffers so importing a pack auto-relinks them
+      const missingByName = new Map<string, SampleAsset[]>();
+      for (const existingSample of projectRef.current.samples) {
+        if (!audioEngine.hasSampleBuffer(existingSample.id)) {
+          const key = normalizeSampleLookupKey(existingSample.name);
+          if (key) {
+            const list = missingByName.get(key) ?? [];
+            list.push(existingSample);
+            missingByName.set(key, list);
+          }
+        }
+      }
+
+      let relinkedCount = 0;
+      const relinkedMeta = new Map<string, { durationSec: number; sampleRate: number; peaks: number[] }>();
+
       for (let i = 0; i < audioItems.length; i++) {
         const { file, relativePath } = audioItems[i];
         try {
@@ -444,9 +473,27 @@ export function useStudioStore() {
             .toString(36)
             .slice(2, 6)}`;
           const decoded = await audioEngine.decodeAndRegisterSample(sampleId, arrBuf);
-          await saveSampleBufferToDb(sampleId, arrBuf);
           const peaks = extractPeaksFromAudioBuffer(decoded, 48);
           const cleanName = file.name.replace(/\.[^.]+$/, '');
+          await saveSampleBufferToDb(sampleId, arrBuf, cleanName);
+
+          // Auto-relink any missing sample IDs from an opened .jbeat matching this filename
+          const nameKey = normalizeSampleLookupKey(cleanName);
+          const toRelink = missingByName.get(nameKey);
+          if (toRelink && toRelink.length > 0) {
+            for (const missingSample of toRelink) {
+              audioEngine.registerSampleBuffer(missingSample.id, decoded);
+              await saveSampleBufferToDb(missingSample.id, arrBuf, missingSample.name);
+              relinkedMeta.set(missingSample.id, {
+                durationSec: decoded.duration,
+                sampleRate: decoded.sampleRate,
+                peaks,
+              });
+              relinkedCount++;
+            }
+            missingByName.delete(nameKey);
+          }
+
           const { bpm, key } = parseFileBpmAndKey(cleanName);
           const { packName, folderPath } = extractFolderMetadata(relativePath);
 
@@ -479,25 +526,33 @@ export function useStudioStore() {
       if (importedAssets.length > 0) {
         commitProject((prev) => ({
           ...prev,
-          samples: [...importedAssets, ...prev.samples],
+          samples: [
+            ...importedAssets,
+            ...prev.samples.map((s) => {
+              const updated = relinkedMeta.get(s.id);
+              return updated ? { ...s, ...updated } : s;
+            }),
+          ],
         }));
 
         const rootFolders = Array.from(rootFoldersSet);
+        const relinkSuffix =
+          relinkedCount > 0 ? ` · Relinked ${relinkedCount} missing .jbeat sample${relinkedCount > 1 ? 's' : ''}` : '';
         if (rootFolders.length === 1) {
           showToast(
             `Imported "${rootFolders[0]}" (${importedAssets.length} sample${
               importedAssets.length > 1 ? 's' : ''
-            })`
+            })${relinkSuffix}`
           );
         } else if (rootFolders.length > 1) {
           showToast(
-            `Imported ${rootFolders.length} folders (${importedAssets.length} samples)`
+            `Imported ${rootFolders.length} folders (${importedAssets.length} samples)${relinkSuffix}`
           );
         } else {
           showToast(
             `Imported ${importedAssets.length} audio sample${
               importedAssets.length > 1 ? 's' : ''
-            } to Browser`
+            } to Browser${relinkSuffix}`
           );
         }
         return { imported: importedAssets.length, rootFolders, assets: importedAssets };
@@ -1030,36 +1085,188 @@ export function useStudioStore() {
           : preset === 'khmer'
             ? createKhmerGrooveProject()
             : createEmptyProject();
+      audioEngine.syncProject(next, true);
       commitProject(next);
       setSelectedChannelId(next.channels[0]?.id ?? 1);
+      setSelectedPlaylistTrackId(next.song.tracks[0]?.id ?? 1);
       setSelectedMixerTrack(1);
+      setEditingChannelId(null);
       showToast(`Loaded "${next.name}"`);
     },
     [commitProject, showToast, stopPlayback]
   );
 
-  const exportJbeatFile = useCallback(() => {
-    const json = serializeJbeat(projectRef.current);
-    const blob = new Blob([json], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    const safeName = projectRef.current.name.replace(/[^a-z0-9-_]+/gi, '_').toLowerCase() || 'jeang_beat';
-    a.download = `${safeName}.jbeat`;
-    a.click();
-    URL.revokeObjectURL(url);
-    showToast(`Exported ${safeName}.jbeat`);
+  const exportJbeatFile = useCallback(async () => {
+    try {
+      const proj = projectRef.current;
+      // Collect every sample ID referenced in samples, sampler channels, and audio clips
+      const neededIds = new Set<string>(proj.samples.map((s) => s.id));
+      for (const ch of proj.channels) {
+        if (ch.instrument.type === 'sampler' && ch.instrument.sampleId) {
+          neededIds.add(ch.instrument.sampleId);
+        }
+      }
+      for (const clip of proj.song.clips) {
+        if (clip.type === 'audio' && clip.sampleId) {
+          neededIds.add(clip.sampleId);
+        }
+      }
+
+      const embeddedSamples: Record<string, string> = {};
+      for (const id of neededIds) {
+        try {
+          let rawBuf = await loadSampleBufferFromDb(id);
+          if (!rawBuf) {
+            const decoded = audioEngine.getSampleBuffer(id);
+            if (decoded) {
+              const wavBlob = encodeAudioBufferToWav(decoded, 16, false);
+              rawBuf = await wavBlob.arrayBuffer();
+            }
+          }
+          if (rawBuf && rawBuf.byteLength > 0) {
+            embeddedSamples[id] = arrayBufferToBase64(rawBuf);
+          }
+        } catch {
+          // Skip individual sample encoding failure so export still succeeds
+        }
+      }
+
+      const json = serializeJbeatWithSamples(proj, embeddedSamples);
+      const blob = new Blob([json], { type: 'application/json' });
+      const safeName = proj.name.replace(/[^a-z0-9-_]+/gi, '_').toLowerCase() || 'jeang_beat';
+      const fileName = `${safeName}.jbeat`;
+      const result = await saveOrShareFile(blob, fileName);
+
+      if (!result.cancelled) {
+        const embeddedCount = Object.keys(embeddedSamples).length;
+        showToast(
+          embeddedCount > 0
+            ? `Exported ${fileName} (${embeddedCount} embedded audio sample${embeddedCount > 1 ? 's' : ''})`
+            : `Exported ${fileName}`
+        );
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to export .jbeat', 'error');
+    }
   }, [showToast]);
 
   const importJbeatFile = useCallback(
     async (file: File) => {
       try {
-        const text = await file.text();
-        const parsed = parseJbeat(text);
+        const { project: parsed, embeddedAudio, zipFilesByName } = await parseJbeatFile(file);
         stopPlayback();
-        commitProject(parsed);
-        setSelectedChannelId(parsed.channels[0]?.id ?? 1);
-        showToast(`Opened "${parsed.name}" (.jbeat)`);
+
+        // Build lookup of already-loaded in-memory sample buffers by normalized name
+        const inMemoryByName = new Map<string, AudioBuffer>();
+        for (const existing of projectRef.current.samples) {
+          const buf = audioEngine.getSampleBuffer(existing.id);
+          if (buf) {
+            const key = normalizeSampleLookupKey(existing.name);
+            if (key) inMemoryByName.set(key, buf);
+          }
+        }
+
+        // Hydrate every sample in the imported project (embedded Base64 -> ZIP -> IndexedDB ID -> IndexedDB name -> in-memory name)
+        const hydratedSamples: SampleAsset[] = [];
+        let hydratedCount = 0;
+
+        for (const sample of parsed.samples) {
+          let nextSample = sample;
+          const idKey = sample.id;
+          const nameKey = normalizeSampleLookupKey(sample.name);
+          const idStemKey = normalizeSampleLookupKey(sample.id);
+
+          let rawBytes: ArrayBuffer | null =
+            embeddedAudio.get(idKey) ??
+            embeddedAudio.get(nameKey) ??
+            embeddedAudio.get(idStemKey) ??
+            zipFilesByName.get(nameKey) ??
+            zipFilesByName.get(idStemKey) ??
+            null;
+
+          if (!rawBytes && !audioEngine.hasSampleBuffer(idKey)) {
+            rawBytes = await loadSampleBufferFromDb(idKey);
+          }
+          if (!rawBytes && !audioEngine.hasSampleBuffer(idKey) && nameKey) {
+            rawBytes = await findSampleBufferByNameInDb(sample.name);
+          }
+
+          if (rawBytes) {
+            try {
+              const decoded = await audioEngine.decodeAndRegisterSample(idKey, rawBytes);
+              await saveSampleBufferToDb(idKey, rawBytes, sample.name);
+              nextSample = {
+                ...sample,
+                durationSec: decoded.duration,
+                sampleRate: decoded.sampleRate,
+                peaks: extractPeaksFromAudioBuffer(decoded, 48),
+              };
+              hydratedCount++;
+            } catch {
+              // Corrupted audio entry; keep project load alive
+            }
+          } else if (audioEngine.hasSampleBuffer(idKey)) {
+            hydratedCount++;
+          } else if (nameKey && inMemoryByName.has(nameKey)) {
+            const memBuf = inMemoryByName.get(nameKey)!;
+            audioEngine.registerSampleBuffer(idKey, memBuf);
+            nextSample = {
+              ...sample,
+              durationSec: memBuf.duration,
+              sampleRate: memBuf.sampleRate,
+              peaks: extractPeaksFromAudioBuffer(memBuf, 48),
+            };
+            hydratedCount++;
+          }
+
+          hydratedSamples.push(nextSample);
+        }
+
+        const hydratedProject: Project = {
+          ...parsed,
+          samples: hydratedSamples,
+        };
+
+        // Check whether any active Sampler channels or Playlist Audio Clips are still missing audio buffers
+        const usedSampleIds = new Set<string>();
+        for (const ch of hydratedProject.channels) {
+          if (ch.instrument.type === 'sampler' && ch.instrument.sampleId) {
+            usedSampleIds.add(ch.instrument.sampleId);
+          }
+        }
+        for (const clip of hydratedProject.song.clips) {
+          if (clip.type === 'audio' && clip.sampleId) {
+            usedSampleIds.add(clip.sampleId);
+          }
+        }
+        const missingCount = Array.from(usedSampleIds).filter(
+          (id) => !audioEngine.hasSampleBuffer(id)
+        ).length;
+
+        // Force full mixer graph rebuild for the newly opened project
+        audioEngine.syncProject(hydratedProject, true);
+        commitProject(hydratedProject);
+        setSelectedChannelId(hydratedProject.channels[0]?.id ?? 1);
+        setSelectedPlaylistTrackId(hydratedProject.song.tracks[0]?.id ?? 1);
+        setSelectedMixerTrack(1);
+        setEditingChannelId(null);
+
+        if (missingCount > 0) {
+          showToast(
+            `Opened "${hydratedProject.name}" — ${missingCount} custom sample${
+              missingCount > 1 ? 's' : ''
+            } missing audio. Import the Sound Pack folder to auto-relink.`,
+            'error'
+          );
+        } else if (hydratedCount > 0) {
+          showToast(
+            `Opened "${hydratedProject.name}" (${hydratedCount} audio sample${
+              hydratedCount > 1 ? 's' : ''
+            } ready)`
+          );
+        } else {
+          showToast(`Opened "${hydratedProject.name}" (.jbeat)`);
+        }
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Invalid .jbeat file', 'error');
       }

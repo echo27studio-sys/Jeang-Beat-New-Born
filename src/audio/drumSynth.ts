@@ -63,8 +63,9 @@ export function midiToFreq(midi: number, finePitchCents = 0): number {
 }
 
 function mapWaveform(w: Waveform): OscillatorType {
-  switch (w) {
+  switch (String(w ?? 'SAW').toUpperCase()) {
     case 'SAW':
+    case 'SAWTOOTH':
       return 'sawtooth';
     case 'SQUARE':
       return 'square';
@@ -72,6 +73,8 @@ function mapWaveform(w: Waveform): OscillatorType {
       return 'triangle';
     case 'SINE':
       return 'sine';
+    default:
+      return 'sawtooth';
   }
 }
 
@@ -506,6 +509,22 @@ function triggerDrum(
       slap.stop(time + 0.055);
       break;
     }
+
+    default: {
+      endTime = time + 0.16 * d;
+      const osc = ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(420 * pitchMult, time);
+      osc.frequency.exponentialRampToValueAtTime(160 * pitchMult, endTime);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.7, time);
+      g.gain.exponentialRampToValueAtTime(0.001, endTime);
+      osc.connect(g);
+      g.connect(out);
+      osc.start(time);
+      osc.stop(endTime + 0.015);
+      break;
+    }
   }
 
   return {
@@ -618,34 +637,44 @@ function triggerSynth(
   inst: Extract<Instrument, { type: 'synth' }>
 ): ActiveVoiceHandle {
   const wf = mapWaveform(inst.waveform);
+  const safeFreq = Number.isFinite(freq) ? Math.max(20, Math.min(16000, freq)) : 261.63;
+  const detune = Number.isFinite(inst.detune) ? Math.max(0, Math.min(50, inst.detune)) : 10;
+  const cutoff = Number.isFinite(inst.cutoff) ? Math.max(0, Math.min(1, inst.cutoff)) : 0.5;
+  const resonance = Number.isFinite(inst.resonance) ? Math.max(0, Math.min(1, inst.resonance)) : 0.22;
+  const attack = Number.isFinite(inst.attack) ? Math.max(0.004, Math.min(2, inst.attack)) : 0.015;
+  const decay = Number.isFinite(inst.decay) ? Math.max(0.02, Math.min(3, inst.decay)) : 0.45;
+  const sustain = Number.isFinite(inst.sustain) ? Math.max(0, Math.min(1, inst.sustain)) : 0.55;
+  const release = Number.isFinite(inst.release) ? Math.max(0.03, Math.min(4, inst.release)) : 0.35;
+  const envAmount = Number.isFinite(inst.envAmount) ? Math.max(0, Math.min(1, inst.envAmount)) : 0.35;
+
   const osc1 = ctx.createOscillator();
   const osc2 = ctx.createOscillator();
   osc1.type = wf;
   osc2.type = wf;
-  osc1.frequency.setValueAtTime(freq, time);
-  osc2.frequency.setValueAtTime(freq, time);
-  osc1.detune.setValueAtTime(-inst.detune * 0.5, time);
-  osc2.detune.setValueAtTime(inst.detune * 0.5, time);
+  osc1.frequency.setValueAtTime(safeFreq, time);
+  osc2.frequency.setValueAtTime(safeFreq, time);
+  osc1.detune.setValueAtTime(-detune * 0.5, time);
+  osc2.detune.setValueAtTime(detune * 0.5, time);
 
   const filter = ctx.createBiquadFilter();
   filter.type = 'lowpass';
-  const baseCutoff = 140 * Math.pow(90, inst.cutoff);
-  const peakCutoff = Math.min(18000, baseCutoff * (1 + inst.envAmount * 5));
-  filter.Q.setValueAtTime(0.6 + inst.resonance * 10, time);
+  const baseCutoff = 140 * Math.pow(90, cutoff);
+  const peakCutoff = Math.min(18000, baseCutoff * (1 + envAmount * 5));
+  filter.Q.setValueAtTime(0.6 + resonance * 10, time);
   filter.frequency.setValueAtTime(baseCutoff, time);
-  filter.frequency.linearRampToValueAtTime(peakCutoff, time + Math.max(0.004, inst.attack));
+  filter.frequency.linearRampToValueAtTime(peakCutoff, time + attack);
   filter.frequency.exponentialRampToValueAtTime(
     Math.max(100, baseCutoff),
-    time + inst.attack + Math.max(0.03, inst.decay)
+    time + attack + Math.max(0.03, decay)
   );
 
   const amp = ctx.createGain();
   const peakAmp = vel * 0.36;
-  const sustainAmp = Math.max(0.001, peakAmp * inst.sustain);
-  const atkEnd = time + Math.max(0.004, inst.attack);
-  const decEnd = atkEnd + Math.max(0.02, inst.decay);
+  const sustainAmp = Math.max(0.001, peakAmp * sustain);
+  const atkEnd = time + attack;
+  const decEnd = atkEnd + decay;
   const releaseStart = Math.max(time + durationSec, atkEnd);
-  const endTime = releaseStart + Math.max(0.03, inst.release);
+  const endTime = releaseStart + release;
 
   amp.gain.setValueAtTime(0.0005, time);
   amp.gain.linearRampToValueAtTime(peakAmp, atkEnd);

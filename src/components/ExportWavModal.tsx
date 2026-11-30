@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { X, Download, FileAudio, Loader2 } from 'lucide-react';
 import { StudioStore } from '../store/useStudioStore';
 import { audioEngine } from '../audio/audioEngine';
+import { saveOrShareFile } from '../model/platformExport';
 
 interface ExportWavModalProps {
   store: StudioStore;
@@ -31,15 +32,13 @@ export const ExportWavModal: React.FC<ExportWavModalProps> = ({ store }) => {
         normalize,
         onProgress: (pct) => setProgress(pct),
       });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
       const safeName =
         project.name.replace(/[^a-z0-9-_]+/gi, '_').toLowerCase() || 'jeang_beat';
-      a.download = `${safeName}_${scope.toLowerCase()}_${bitDepth}bit.wav`;
-      a.click();
-      URL.revokeObjectURL(url);
-      showToast(`Exported ${a.download}`);
+      const fileName = `${safeName}_${scope.toLowerCase()}_${bitDepth}bit.wav`;
+      const result = await saveOrShareFile(blob, fileName);
+      if (!result.cancelled) {
+        showToast(`Exported ${fileName}`);
+      }
       setExportModalOpen(false);
     } catch {
       showToast('Failed to render WAV audio', 'error');

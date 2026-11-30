@@ -1,0 +1,15 @@
+{
+  "appId": "com.echo27studio.jeangbeat",
+  "appName": "Jeang-Beat 3.0",
+  "webDir": "dist",
+  "backgroundColor": "#0F1115",
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "backgroundColor": "#0F1115",
+    "allowMixedContent": true,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": true
+  }
+}

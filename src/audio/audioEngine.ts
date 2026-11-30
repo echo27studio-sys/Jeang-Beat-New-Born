@@ -164,7 +164,8 @@ class JeangBeatAudioEngine {
         const src = this.ctx.createBufferSource();
         src.buffer = buf;
         const gain = this.ctx.createGain();
-        gain.gain.setValueAtTime(clip.gain, audioTime);
+        const safeGain = Number.isFinite(clip.gain) ? Math.max(0, Math.min(2, clip.gain)) : 0.9;
+        gain.gain.setValueAtTime(safeGain, audioTime);
         const masterIn = this.mixerGraph.tracks.get(0)?.input ?? this.ctx.destination;
         src.connect(gain);
         gain.connect(masterIn);
@@ -286,12 +287,14 @@ class JeangBeatAudioEngine {
 
     try {
       const dest = this.getChannelDestination(ctx, channel, ctx.currentTime);
+      const safeChVol = Number.isFinite(channel.volume) ? channel.volume : 0.8;
+      const safeChPan = Number.isFinite(channel.pan) ? channel.pan : 0;
       const handle = triggerInstrumentVoice(ctx, dest, channel.instrument, {
         time: ctx.currentTime,
         durationSec: 0.35,
         pitch,
-        velocity: (velocity / 127) * channel.volume,
-        pan: channel.pan,
+        velocity: (velocity / 127) * safeChVol,
+        pan: safeChPan,
         sampleBuffers: this.sampleBuffers,
       });
 
@@ -378,9 +381,10 @@ class JeangBeatAudioEngine {
     const bus = graph?.tracks.get(channel.mixerTrack) ?? graph?.tracks.get(0);
     if (!bus) return ctx.destination;
 
-    if (Math.abs(channel.pan) > 0.02 && typeof ctx.createStereoPanner === 'function') {
+    const safePan = Number.isFinite(channel.pan) ? Math.max(-1, Math.min(1, channel.pan)) : 0;
+    if (Math.abs(safePan) > 0.02 && typeof ctx.createStereoPanner === 'function') {
       const panner = ctx.createStereoPanner();
-      panner.pan.setValueAtTime(Math.max(-1, Math.min(1, channel.pan)), time);
+      panner.pan.setValueAtTime(safePan, time);
       panner.connect(bus.input);
       return panner;
     }
@@ -474,11 +478,12 @@ class JeangBeatAudioEngine {
               const src = ctx.createBufferSource();
               src.buffer = buf;
               const gain = ctx.createGain();
-              gain.gain.setValueAtTime(clip.gain, sliceAudioTime + offset);
+              const safeGain = Number.isFinite(clip.gain) ? Math.max(0, Math.min(2, clip.gain)) : 0.9;
+              gain.gain.setValueAtTime(safeGain, sliceAudioTime + offset);
               const masterIn = graph.tracks.get(0)?.input ?? ctx.destination;
               src.connect(gain);
               gain.connect(masterIn);
-              const clipSec = clip.lengthTicks * secPerTick;
+              const clipSec = Math.max(0.02, clip.lengthTicks * secPerTick);
               if (liveMode) {
                 this.activeAudioClips.add(src);
                 src.onended = () => {
@@ -552,11 +557,13 @@ class JeangBeatAudioEngine {
 
       try {
         const dest = this.getChannelDestination(ctx, ch, noteTime, graph);
+        const safeChVol = Number.isFinite(ch.volume) ? ch.volume : 0.8;
+        const safeNoteVel = Number.isFinite(ev.note.velocity) ? ev.note.velocity : 100;
         const handle = triggerInstrumentVoice(ctx, dest, ch.instrument, {
           time: noteTime,
           durationSec: durSec,
           pitch: ev.note.pitch,
-          velocity: (ev.note.velocity / 127) * ch.volume,
+          velocity: (safeNoteVel / 127) * safeChVol,
           pan: ev.note.pan,
           finePitch: ev.note.finePitch,
           sampleBuffers: this.sampleBuffers,
