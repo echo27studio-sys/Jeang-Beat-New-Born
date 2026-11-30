@@ -1,0 +1,6 @@
+{
+  "name": "Jeang-Beat 3.0 Web Studio",
+  "description": "FL Studio-inspired browser DAW faithfully adapting Jeang-Beat with Channel Rack, Euclidean Ring View, Piano Roll with 808 slides, Playlist arranger, real-time Mixer FX with live EQ & sidechain, 3.0 Sound Browser, Perform Pads, .jbeat project support, and WAV export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

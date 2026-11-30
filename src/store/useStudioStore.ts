@@ -1,0 +1,1157 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Channel,
+  Clip,
+  Instrument,
+  PlayMode,
+  Project,
+  ROOT_PITCH,
+  SampleAsset,
+  StudioView,
+  TICKS_PER_BAR,
+  TICKS_PER_BEAT,
+  TICKS_PER_STEP,
+  patternLengthTicks,
+} from '../model/types';
+import {
+  createDemoProject,
+  createEmptyProject,
+  createKhmerGrooveProject,
+} from '../model/defaults';
+import {
+  addChannelToProject,
+  createNoteId,
+  getActivePattern,
+  parseJbeat,
+  quantizeTick,
+  serializeJbeat,
+  updatePatternNotes,
+} from '../model/operations';
+import {
+  deleteSampleBuffersFromDb,
+  extractPeaksFromAudioBuffer,
+  loadSampleBufferFromDb,
+  parseFileBpmAndKey,
+  saveSampleBufferToDb,
+} from '../model/sampleDb';
+import { audioEngine } from '../audio/audioEngine';
+
+const AUTOSAVE_KEY = 'jeang_beat_3_autosave_v1';
+const FAVORITES_KEY = 'jeang_beat_3_favorites_v1';
+const MAX_HISTORY = 50;
+
+export interface BrowserDragPayload {
+  kind: 'instrument' | 'sample';
+  name: string;
+  color: number;
+  instrument: Instrument;
+  sampleId?: string;
+}
+
+export interface ToastMessage {
+  id: number;
+  text: string;
+  tone?: 'gold' | 'info' | 'error';
+}
+
+export interface AudioImportItem {
+  file: File;
+  relativePath?: string;
+}
+
+export interface ImportProgress {
+  done: number;
+  total: number;
+  label: string;
+}
+
+const AUDIO_FILE_EXT_RE = /\.(wav|mp3|ogg|m4a|flac|aac|aif|aiff|webm|opus)$/i;
+
+function isSupportedAudioFile(file: File, relativePath?: string): boolean {
+  const name = file.name || '';
+  if (!name || name.startsWith('.')) return false;
+  if (relativePath && /(^|\/)(__MACOSX|\.)/.test(relativePath)) return false;
+  if (file.type && file.type.startsWith('audio/')) return true;
+  return AUDIO_FILE_EXT_RE.test(name);
+}
+
+function extractFolderMetadata(relativePath?: string): {
+  packName?: string;
+  folderPath?: string;
+} {
+  if (!relativePath) return {};
+  const normalized = relativePath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  const parts = normalized.split('/').filter(Boolean);
+  if (parts.length <= 1) return {};
+  const dirParts = parts.slice(0, -1);
+  return {
+    packName: dirParts[0],
+    folderPath: dirParts.join('/'),
+  };
+}
+
+function loadInitialProject(): Project {
+  try {
+    const raw = localStorage.getItem(AUTOSAVE_KEY);
+    if (raw) {
+      const parsed = parseJbeat(raw);
+      if (parsed.channels.length > 0 && parsed.patterns.length > 0) {
+        return parsed;
+      }
+    }
+  } catch {
+    // fallback to demo
+  }
+  return createDemoProject();
+}
+
+export function useStudioStore() {
+  const [project, setProjectRaw] = useState<Project>(loadInitialProject);
+  const [undoStack, setUndoStack] = useState<Project[]>([]);
+  const [redoStack, setRedoStack] = useState<Project[]>([]);
+
+  const [activeView, setActiveViewRaw] = useState<StudioView>('pattern');
+  const [selectedChannelId, setSelectedChannelId] = useState<number>(() => {
+    const p = loadInitialProject();
+    return p.channels[7]?.id ?? p.channels[0]?.id ?? 1; // default to 808 for Piano Roll convenience
+  });
+  const [selectedPlaylistTrackId, setSelectedPlaylistTrackId] = useState<number>(() => {
+    const p = loadInitialProject();
+    return p.song.tracks[0]?.id ?? 1;
+  });
+  const [selectedMixerTrack, setSelectedMixerTrack] = useState<number>(4); // 808 Sub (shows sidechain + sat)
+  const [editingChannelId, setEditingChannelId] = useState<number | null>(null);
+
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [isRecording, setIsRecording] = useState(false);
+  const [countInBeat, setCountInBeat] = useState<number | null>(null);
+  const [playMode, setPlayModeState] = useState<PlayMode>('PAT');
+  const [metronome, setMetronomeState] = useState(false);
+  const [playheadTick, setPlayheadTick] = useState(0);
+
+  const [browserOpen, setBrowserOpen] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
+  );
+  const [performPadsOpen, setPerformPadsOpen] = useState(false);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [favorites, setFavorites] = useState<string[]>(() => {
+    try {
+      const saved = localStorage.getItem(FAVORITES_KEY);
+      return saved ? JSON.parse(saved) : ['builtin_kick_punch', 'builtin_808_glide', 'builtin_khmer_chhing'];
+    } catch {
+      return [];
+    }
+  });
+  const [toast, setToast] = useState<ToastMessage | null>(null);
+  const [importProgress, setImportProgress] = useState<ImportProgress | null>(null);
+
+  const projectRef = useRef(project);
+  projectRef.current = project;
+  const countInTimersRef = useRef<number[]>([]);
+
+  const clearCountIn = useCallback(() => {
+    for (const id of countInTimersRef.current) {
+      window.clearTimeout(id);
+    }
+    countInTimersRef.current = [];
+    setCountInBeat(null);
+  }, []);
+
+  useEffect(() => clearCountIn, [clearCountIn]);
+
+  const showToast = useCallback((text: string, tone: ToastMessage['tone'] = 'gold') => {
+    const id = Date.now();
+    setToast({ id, text, tone });
+    window.setTimeout(() => {
+      setToast((curr) => (curr?.id === id ? null : curr));
+    }, 3000);
+  }, []);
+
+  // Hydrate uploaded samples from IndexedDB on mount
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      for (const sample of projectRef.current.samples) {
+        if (audioEngine.hasSampleBuffer(sample.id)) continue;
+        const buf = await loadSampleBufferFromDb(sample.id);
+        if (buf && active) {
+          try {
+            await audioEngine.decodeAndRegisterSample(sample.id, buf);
+          } catch {
+            // ignore corrupted sample
+          }
+        }
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Sync project to Web Audio Engine (smooth live param updates unless FX topology changes) & debounced autosave
+  useEffect(() => {
+    audioEngine.syncProject(project, false);
+    const timer = window.setTimeout(() => {
+      try {
+        localStorage.setItem(AUTOSAVE_KEY, serializeJbeat(project));
+      } catch {
+        // ignore quota errors
+      }
+    }, 450);
+    return () => clearTimeout(timer);
+  }, [project]);
+
+  useEffect(() => {
+    audioEngine.setMetronome(metronome);
+  }, [metronome]);
+
+  // 60fps Playhead synchronization loop while playing
+  useEffect(() => {
+    if (!isPlaying) return;
+    let rafId = 0;
+    const tick = () => {
+      setPlayheadTick(audioEngine.getPlayheadTick());
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [isPlaying]);
+
+  const commitProject = useCallback(
+    (updater: Project | ((prev: Project) => Project), recordHistory = true) => {
+      setProjectRaw((prev) => {
+        const next = typeof updater === 'function' ? updater(prev) : updater;
+        if (next === prev) return prev;
+        if (recordHistory) {
+          setUndoStack((stack) => [...stack.slice(-(MAX_HISTORY - 1)), prev]);
+          setRedoStack([]);
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  const undo = useCallback(() => {
+    setUndoStack((stack) => {
+      if (stack.length === 0) return stack;
+      const previous = stack[stack.length - 1];
+      setRedoStack((r) => [...r.slice(-(MAX_HISTORY - 1)), projectRef.current]);
+      setProjectRaw(previous);
+      showToast('Undo', 'info');
+      return stack.slice(0, -1);
+    });
+  }, [showToast]);
+
+  const redo = useCallback(() => {
+    setRedoStack((stack) => {
+      if (stack.length === 0) return stack;
+      const next = stack[stack.length - 1];
+      setUndoStack((u) => [...u.slice(-(MAX_HISTORY - 1)), projectRef.current]);
+      setProjectRaw(next);
+      showToast('Redo', 'info');
+      return stack.slice(0, -1);
+    });
+  }, [showToast]);
+
+  const togglePlay = useCallback(() => {
+    clearCountIn();
+    setIsPlaying((playing) => {
+      if (playing) {
+        audioEngine.stop();
+        setPlayheadTick(0);
+        setIsRecording(false);
+        return false;
+      } else {
+        audioEngine.syncProject(projectRef.current, false);
+        audioEngine.setPlayMode(playMode);
+        audioEngine.start(playheadTick);
+        return true;
+      }
+    });
+  }, [clearCountIn, playMode, playheadTick]);
+
+  const stopPlayback = useCallback(() => {
+    clearCountIn();
+    audioEngine.stop();
+    setIsPlaying(false);
+    setIsRecording(false);
+    setPlayheadTick(0);
+  }, [clearCountIn]);
+
+  const seekTo = useCallback((tick: number) => {
+    const safe = Math.max(0, Math.floor(tick));
+    setPlayheadTick(safe);
+    audioEngine.seekTick(safe);
+  }, []);
+
+  const setPlayMode = useCallback((mode: PlayMode) => {
+    setPlayModeState(mode);
+    audioEngine.setPlayMode(mode);
+    setPlayheadTick(0);
+  }, []);
+
+  const setActiveView = useCallback(
+    (view: StudioView) => {
+      setActiveViewRaw(view);
+      if (view === 'playlist') {
+        setPlayMode('SONG');
+      } else if (view === 'pattern' || view === 'pianoroll') {
+        setPlayMode('PAT');
+      }
+    },
+    [setPlayMode]
+  );
+
+  const toggleRecord = useCallback(() => {
+    // Cancel active count-in if tapped again
+    if (countInBeat !== null) {
+      clearCountIn();
+      setIsRecording(false);
+      return;
+    }
+
+    if (isRecording) {
+      setIsRecording(false);
+      return;
+    }
+
+    if (isPlaying) {
+      setIsRecording(true);
+      showToast('Recording armed', 'info');
+      return;
+    }
+
+    // Stopped -> 4-beat tempo-synced count-in before recording on Beat 1
+    clearCountIn();
+    const beatMs = (60 / Math.max(10, projectRef.current.tempo)) * 1000;
+    setPlayModeState('PAT');
+    audioEngine.setPlayMode('PAT');
+    setCountInBeat(1);
+    audioEngine.playCountInClick(true);
+
+    const timers: number[] = [];
+    for (let beat = 2; beat <= 4; beat++) {
+      timers.push(
+        window.setTimeout(() => {
+          setCountInBeat(beat);
+          audioEngine.playCountInClick(false);
+        }, Math.round((beat - 1) * beatMs))
+      );
+    }
+
+    timers.push(
+      window.setTimeout(() => {
+        countInTimersRef.current = [];
+        setCountInBeat(null);
+        setIsRecording(true);
+        audioEngine.syncProject(projectRef.current, false);
+        audioEngine.setPlayMode('PAT');
+        audioEngine.start(0);
+        setIsPlaying(true);
+      }, Math.round(4 * beatMs))
+    );
+
+    countInTimersRef.current = timers;
+  }, [clearCountIn, countInBeat, isPlaying, isRecording, showToast]);
+
+  const recordLiveHit = useCallback(
+    (channel: Channel, pitch = ROOT_PITCH, velocity = 108) => {
+      audioEngine.triggerChannelLive(channel, pitch, velocity);
+      if (!isRecording || !isPlaying) return;
+
+      const proj = projectRef.current;
+      const pat = getActivePattern(proj);
+      if (!pat) return;
+
+      const rawTick = audioEngine.getPlayheadTick() % patternLengthTicks(pat);
+      const snappedTick = quantizeTick(rawTick, pat.stepTicks) % patternLengthTicks(pat);
+      const existing = pat.notes[channel.id] ?? [];
+      const alreadyThere = existing.some(
+        (n) => Math.abs(n.startTick - snappedTick) < 6 && n.pitch === pitch
+      );
+      if (alreadyThere) return;
+
+      const newNote = {
+        id: createNoteId(),
+        startTick: snappedTick,
+        durationTicks: pat.stepTicks,
+        pitch,
+        velocity,
+        pan: 0,
+        finePitch: 0,
+      };
+      commitProject(
+        (p) => updatePatternNotes(p, pat.id, channel.id, [...(getActivePattern(p).notes[channel.id] ?? []), newNote]),
+        false
+      );
+    },
+    [commitProject, isPlaying, isRecording]
+  );
+
+  // Import local audio files or entire Sound Pack folders (preserving nested subfolders)
+  const importAudioFiles = useCallback(
+    async (
+      files: FileList | File[] | AudioImportItem[]
+    ): Promise<{ imported: number; rootFolders: string[]; assets: SampleAsset[] }> => {
+      const rawItems: AudioImportItem[] = Array.from(files as ArrayLike<File | AudioImportItem>).map(
+        (entry) => {
+          if (entry instanceof File) {
+            const rel =
+              (entry as File & { webkitRelativePath?: string }).webkitRelativePath || undefined;
+            return { file: entry, relativePath: rel };
+          }
+          return entry;
+        }
+      );
+
+      const audioItems = rawItems.filter(({ file, relativePath }) =>
+        isSupportedAudioFile(file, relativePath)
+      );
+
+      if (audioItems.length === 0) {
+        showToast('No supported audio files found (.wav, .mp3, .ogg, .m4a, .flac)', 'error');
+        return { imported: 0, rootFolders: [], assets: [] };
+      }
+
+      const rootFoldersSet = new Set<string>();
+      for (const item of audioItems) {
+        const { packName } = extractFolderMetadata(item.relativePath);
+        if (packName) rootFoldersSet.add(packName);
+      }
+
+      const primaryLabel =
+        rootFoldersSet.size === 1
+          ? Array.from(rootFoldersSet)[0]
+          : rootFoldersSet.size > 1
+            ? `${rootFoldersSet.size} sound packs`
+            : audioItems.length === 1
+              ? audioItems[0].file.name
+              : `${audioItems.length} audio files`;
+
+      const importedAssets: SampleAsset[] = [];
+      let failedCount = 0;
+
+      if (audioItems.length > 1) {
+        setImportProgress({ done: 0, total: audioItems.length, label: primaryLabel });
+      }
+
+      for (let i = 0; i < audioItems.length; i++) {
+        const { file, relativePath } = audioItems[i];
+        try {
+          const arrBuf = await file.arrayBuffer();
+          const sampleId = `smp_${Date.now().toString(36)}_${i.toString(36)}_${Math.random()
+            .toString(36)
+            .slice(2, 6)}`;
+          const decoded = await audioEngine.decodeAndRegisterSample(sampleId, arrBuf);
+          await saveSampleBufferToDb(sampleId, arrBuf);
+          const peaks = extractPeaksFromAudioBuffer(decoded, 48);
+          const cleanName = file.name.replace(/\.[^.]+$/, '');
+          const { bpm, key } = parseFileBpmAndKey(cleanName);
+          const { packName, folderPath } = extractFolderMetadata(relativePath);
+
+          importedAssets.push({
+            id: sampleId,
+            name: cleanName,
+            durationSec: decoded.duration,
+            sampleRate: decoded.sampleRate,
+            peaks,
+            category: 'Uploaded',
+            packName,
+            folderPath,
+            bpm,
+            key,
+          });
+        } catch {
+          failedCount++;
+        }
+
+        if (audioItems.length > 1) {
+          setImportProgress({ done: i + 1, total: audioItems.length, label: primaryLabel });
+          if ((i + 1) % 4 === 0) {
+            await new Promise((r) => window.setTimeout(r, 0));
+          }
+        }
+      }
+
+      setImportProgress(null);
+
+      if (importedAssets.length > 0) {
+        commitProject((prev) => ({
+          ...prev,
+          samples: [...importedAssets, ...prev.samples],
+        }));
+
+        const rootFolders = Array.from(rootFoldersSet);
+        if (rootFolders.length === 1) {
+          showToast(
+            `Imported "${rootFolders[0]}" (${importedAssets.length} sample${
+              importedAssets.length > 1 ? 's' : ''
+            })`
+          );
+        } else if (rootFolders.length > 1) {
+          showToast(
+            `Imported ${rootFolders.length} folders (${importedAssets.length} samples)`
+          );
+        } else {
+          showToast(
+            `Imported ${importedAssets.length} audio sample${
+              importedAssets.length > 1 ? 's' : ''
+            } to Browser`
+          );
+        }
+        return { imported: importedAssets.length, rootFolders, assets: importedAssets };
+      }
+
+      if (failedCount > 0) {
+        showToast(`Could not decode ${failedCount} audio file${failedCount > 1 ? 's' : ''}`, 'error');
+      }
+      return { imported: 0, rootFolders: [], assets: [] };
+    },
+    [commitProject, showToast]
+  );
+
+  const removeSoundPack = useCallback(
+    (folderPathPrefix: string) => {
+      const current = projectRef.current.samples;
+      const toRemove =
+        folderPathPrefix === '__SINGLE__'
+          ? current.filter((s) => !s.folderPath)
+          : current.filter(
+              (s) =>
+                s.folderPath === folderPathPrefix ||
+                (s.folderPath?.startsWith(`${folderPathPrefix}/`) ?? false)
+            );
+
+      if (toRemove.length === 0) return;
+      const removeIds = new Set(toRemove.map((s) => s.id));
+
+      commitProject((prev) => ({
+        ...prev,
+        samples: prev.samples.filter((s) => !removeIds.has(s.id)),
+      }));
+      void deleteSampleBuffersFromDb(Array.from(removeIds));
+
+      const label =
+        folderPathPrefix === '__SINGLE__'
+          ? 'Single Uploads'
+          : folderPathPrefix.split('/').pop() || folderPathPrefix;
+      showToast(`Removed "${label}" (${toRemove.length} sample${toRemove.length > 1 ? 's' : ''})`, 'info');
+    },
+    [commitProject, showToast]
+  );
+
+  const removeSample = useCallback(
+    (sampleId: string) => {
+      const target = projectRef.current.samples.find((s) => s.id === sampleId);
+      if (!target) return;
+      commitProject((prev) => ({
+        ...prev,
+        samples: prev.samples.filter((s) => s.id !== sampleId),
+      }));
+      void deleteSampleBuffersFromDb([sampleId]);
+      showToast(`Removed "${target.name}"`, 'info');
+    },
+    [commitProject, showToast]
+  );
+
+  const toggleFavorite = useCallback((itemId: string) => {
+    setFavorites((prev) => {
+      const next = prev.includes(itemId)
+        ? prev.filter((x) => x !== itemId)
+        : [...prev, itemId];
+      try {
+        localStorage.setItem(FAVORITES_KEY, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  // Drag-and-drop helpers from Sound Browser
+  const handleDropSoundOnChannelRack = useCallback(
+    (payload: BrowserDragPayload, targetChannelId?: number) => {
+      if (targetChannelId !== undefined) {
+        commitProject((prev) => ({
+          ...prev,
+          channels: prev.channels.map((ch) =>
+            ch.id === targetChannelId
+              ? { ...ch, name: payload.name, instrument: payload.instrument }
+              : ch
+          ),
+        }));
+        showToast(`Replaced channel with "${payload.name}"`);
+      } else {
+        commitProject((prev) => {
+          const { project: next, channel } = addChannelToProject(
+            prev,
+            payload.name,
+            payload.instrument,
+            undefined,
+            payload.color
+          );
+          setSelectedChannelId(channel.id);
+          return next;
+        });
+        showToast(`Added "${payload.name}" to Channel Rack`);
+      }
+    },
+    [commitProject, showToast]
+  );
+
+  const handleDropSoundOnMixerTrack = useCallback(
+    (payload: BrowserDragPayload, mixerTrackIndex: number) => {
+      const safeInsert = mixerTrackIndex === 0 ? 1 : mixerTrackIndex;
+      commitProject((prev) => {
+        const { project: next, channel } = addChannelToProject(
+          prev,
+          payload.name,
+          payload.instrument,
+          safeInsert,
+          payload.color
+        );
+        setSelectedChannelId(channel.id);
+        return next;
+      });
+      showToast(`Added "${payload.name}" routed to Insert ${safeInsert}`);
+    },
+    [commitProject, showToast]
+  );
+
+  const handleDropSoundOnPlaylist = useCallback(
+    (payload: BrowserDragPayload, trackId?: number, startTick?: number) => {
+      const proj = projectRef.current;
+      const resolvedTrack =
+        (trackId !== undefined ? proj.song.tracks.find((t) => t.id === trackId) : undefined) ??
+        proj.song.tracks.find((t) => t.id === selectedPlaylistTrackId) ??
+        proj.song.tracks[0];
+      if (!resolvedTrack) return;
+
+      const targetTrackId = resolvedTrack.id;
+      const trackClips = proj.song.clips.filter((c) => c.trackId === targetTrackId);
+      const nextFreeTick =
+        trackClips.length > 0
+          ? Math.ceil(
+              Math.max(...trackClips.map((c) => c.startTick + c.lengthTicks)) / TICKS_PER_BEAT
+            ) * TICKS_PER_BEAT
+          : 0;
+      const dropTick = Math.max(0, startTick ?? nextFreeTick);
+
+      if (payload.sampleId) {
+        const sample = proj.samples.find((s) => s.id === payload.sampleId);
+        const secPerTick = 60 / proj.tempo / TICKS_PER_BEAT;
+        const lengthTicks = sample
+          ? Math.max(TICKS_PER_STEP, Math.round(sample.durationSec / secPerTick))
+          : TICKS_PER_BAR;
+
+        commitProject((prev) => ({
+          ...prev,
+          nextId: prev.nextId + 1,
+          song: {
+            ...prev.song,
+            clips: [
+              ...prev.song.clips,
+              {
+                type: 'audio',
+                id: prev.nextId,
+                trackId: targetTrackId,
+                startTick: dropTick,
+                lengthTicks,
+                sampleId: payload.sampleId!,
+                name: payload.name,
+                gain: 0.9,
+                color: payload.color,
+                muted: false,
+              },
+            ],
+          },
+        }));
+        setSelectedPlaylistTrackId(targetTrackId);
+        showToast(`Added "${payload.name}" to ${resolvedTrack.name}`);
+      } else {
+        // Built-in instrument dragged or added to Playlist -> create channel + quick 1-bar pattern clip
+        commitProject((prev) => {
+          const { project: pWithCh, channel } = addChannelToProject(
+            prev,
+            payload.name,
+            payload.instrument,
+            undefined,
+            payload.color
+          );
+          const patId = pWithCh.nextId;
+          const clipId = pWithCh.nextId + 1;
+          const newPattern = {
+            id: patId,
+            name: payload.name,
+            color: payload.color,
+            lengthSteps: 16,
+            stepTicks: TICKS_PER_STEP,
+            notes: {
+              [channel.id]: [
+                {
+                  id: createNoteId(),
+                  startTick: 0,
+                  durationTicks: TICKS_PER_STEP * 2,
+                  pitch: payload.instrument.type === 'bass808' ? 36 : ROOT_PITCH,
+                  velocity: 105,
+                  pan: 0,
+                  finePitch: 0,
+                },
+              ],
+            },
+          };
+          return {
+            ...pWithCh,
+            nextId: pWithCh.nextId + 2,
+            patterns: [...pWithCh.patterns, newPattern],
+            song: {
+              ...pWithCh.song,
+              clips: [
+                ...pWithCh.song.clips,
+                {
+                  type: 'pattern',
+                  id: clipId,
+                  trackId: targetTrackId,
+                  startTick: dropTick,
+                  lengthTicks: TICKS_PER_BAR,
+                  patternId: patId,
+                  muted: false,
+                },
+              ],
+            },
+          };
+        });
+        setSelectedPlaylistTrackId(targetTrackId);
+        showToast(`Added "${payload.name}" clip to ${resolvedTrack.name}`);
+      }
+    },
+    [commitProject, selectedPlaylistTrackId, showToast]
+  );
+
+  // Place multiple SampleAssets sequentially onto a Playlist track
+  const placeSamplesOnPlaylist = useCallback(
+    (samplesToPlace: SampleAsset[], trackId?: number, startTick?: number) => {
+      if (samplesToPlace.length === 0) return;
+      const proj = projectRef.current;
+      const resolvedTrack =
+        (trackId !== undefined ? proj.song.tracks.find((t) => t.id === trackId) : undefined) ??
+        proj.song.tracks.find((t) => t.id === selectedPlaylistTrackId) ??
+        proj.song.tracks[0];
+      if (!resolvedTrack) return;
+
+      const targetTrackId = resolvedTrack.id;
+      const secPerTick = 60 / proj.tempo / TICKS_PER_BEAT;
+      const existingOnTrack = proj.song.clips.filter((c) => c.trackId === targetTrackId);
+      let cursor =
+        startTick !== undefined
+          ? Math.max(0, startTick)
+          : existingOnTrack.length > 0
+            ? Math.ceil(
+                Math.max(...existingOnTrack.map((c) => c.startTick + c.lengthTicks)) / TICKS_PER_BEAT
+              ) * TICKS_PER_BEAT
+            : 0;
+
+      commitProject((prev) => {
+        let nextId = prev.nextId;
+        const newClips: Clip[] = [];
+        samplesToPlace.forEach((sample, idx) => {
+          const lengthTicks = Math.max(TICKS_PER_STEP, Math.round(sample.durationSec / secPerTick));
+          newClips.push({
+            type: 'audio',
+            id: nextId++,
+            trackId: targetTrackId,
+            startTick: cursor,
+            lengthTicks,
+            sampleId: sample.id,
+            name: sample.name,
+            gain: 0.9,
+            color: (idx + 3) % 8,
+            muted: false,
+          });
+          cursor += Math.max(TICKS_PER_BEAT, Math.ceil(lengthTicks / TICKS_PER_BEAT) * TICKS_PER_BEAT);
+        });
+
+        return {
+          ...prev,
+          nextId,
+          song: {
+            ...prev.song,
+            clips: [...prev.song.clips, ...newClips],
+          },
+        };
+      });
+
+      setSelectedPlaylistTrackId(targetTrackId);
+      showToast(
+        samplesToPlace.length === 1
+          ? `Added "${samplesToPlace[0].name}" to ${resolvedTrack.name}`
+          : `Added ${samplesToPlace.length} audio clips to ${resolvedTrack.name}`
+      );
+    },
+    [commitProject, selectedPlaylistTrackId, showToast]
+  );
+
+  const dropFolderSamplesOnPlaylist = useCallback(
+    (sampleIds: string[], trackId?: number, startTick?: number) => {
+      const byId = new Map(projectRef.current.samples.map((s) => [s.id, s]));
+      const list = sampleIds
+        .map((id) => byId.get(id))
+        .filter((s): s is SampleAsset => Boolean(s));
+      placeSamplesOnPlaylist(list, trackId, startTick);
+    },
+    [placeSamplesOnPlaylist]
+  );
+
+  const dropExternalFilesOnPlaylist = useCallback(
+    async (items: AudioImportItem[], trackId?: number, startTick?: number) => {
+      const res = await importAudioFiles(items);
+      if (res.assets.length > 0) {
+        placeSamplesOnPlaylist(res.assets, trackId, startTick);
+      }
+    },
+    [importAudioFiles, placeSamplesOnPlaylist]
+  );
+
+  // Pattern, Channel & Playlist Track management actions
+  const deleteChannel = useCallback(
+    (channelId: number) => {
+      const curr = projectRef.current;
+      if (curr.channels.length <= 1) {
+        showToast('Project must keep at least one channel', 'error');
+        return;
+      }
+      const target = curr.channels.find((c) => c.id === channelId);
+      const remaining = curr.channels.filter((c) => c.id !== channelId);
+      commitProject((prev) => ({
+        ...prev,
+        channels: prev.channels.filter((c) => c.id !== channelId),
+        patterns: prev.patterns.map((pat) => {
+          if (!(channelId in pat.notes)) return pat;
+          const nextNotes = { ...pat.notes };
+          delete nextNotes[channelId];
+          return { ...pat, notes: nextNotes };
+        }),
+      }));
+      if (selectedChannelId === channelId && remaining[0]) {
+        setSelectedChannelId(remaining[0].id);
+      }
+      if (editingChannelId === channelId) {
+        setEditingChannelId(null);
+      }
+      showToast(`Deleted "${target?.name ?? 'Channel'}"`, 'info');
+    },
+    [commitProject, editingChannelId, selectedChannelId, showToast]
+  );
+
+  const deletePattern = useCallback(
+    (patternId: number) => {
+      const curr = projectRef.current;
+      if (curr.patterns.length <= 1) {
+        showToast('Project must keep at least one pattern', 'error');
+        return;
+      }
+      const idx = curr.patterns.findIndex((p) => p.id === patternId);
+      const target = curr.patterns[idx];
+      const remaining = curr.patterns.filter((p) => p.id !== patternId);
+      const fallbackId = remaining[Math.max(0, Math.min(idx, remaining.length - 1))]?.id ?? remaining[0].id;
+
+      commitProject((prev) => ({
+        ...prev,
+        patterns: prev.patterns.filter((p) => p.id !== patternId),
+        currentPatternId: prev.currentPatternId === patternId ? fallbackId : prev.currentPatternId,
+        song: {
+          ...prev.song,
+          clips: prev.song.clips.filter(
+            (c) => !(c.type === 'pattern' && c.patternId === patternId)
+          ),
+        },
+      }));
+      showToast(`Deleted "${target?.name ?? 'Pattern'}"`, 'info');
+    },
+    [commitProject, showToast]
+  );
+
+  const renamePattern = useCallback(
+    (patternId: number, name: string) => {
+      const trimmed = name.trim();
+      if (!trimmed) return;
+      commitProject((prev) => ({
+        ...prev,
+        patterns: prev.patterns.map((p) => (p.id === patternId ? { ...p, name: trimmed } : p)),
+      }));
+    },
+    [commitProject]
+  );
+
+  const addPlaylistTrack = useCallback(
+    (name?: string) => {
+      const newId = projectRef.current.nextId;
+      const count = projectRef.current.song.tracks.length + 1;
+      const label = name?.trim() || `Track ${count}`;
+      commitProject((prev) => ({
+        ...prev,
+        nextId: prev.nextId + 1,
+        song: {
+          ...prev.song,
+          tracks: [
+            ...prev.song.tracks,
+            {
+              id: newId,
+              name: label,
+              muted: false,
+              solo: false,
+              color: (count - 1) % 8,
+            },
+          ],
+        },
+      }));
+      setSelectedPlaylistTrackId(newId);
+      showToast(`Added "${label}"`);
+    },
+    [commitProject, showToast]
+  );
+
+  const renamePlaylistTrack = useCallback(
+    (trackId: number, name: string) => {
+      const trimmed = name.trim();
+      if (!trimmed) return;
+      commitProject((prev) => ({
+        ...prev,
+        song: {
+          ...prev.song,
+          tracks: prev.song.tracks.map((tr) => (tr.id === trackId ? { ...tr, name: trimmed } : tr)),
+        },
+      }));
+    },
+    [commitProject]
+  );
+
+  const recolorPlaylistTrack = useCallback(
+    (trackId: number, color: number) => {
+      commitProject((prev) => ({
+        ...prev,
+        song: {
+          ...prev.song,
+          tracks: prev.song.tracks.map((tr) => (tr.id === trackId ? { ...tr, color } : tr)),
+        },
+      }));
+    },
+    [commitProject]
+  );
+
+  const movePlaylistTrack = useCallback(
+    (trackId: number, dir: -1 | 1) => {
+      commitProject((prev) => {
+        const idx = prev.song.tracks.findIndex((tr) => tr.id === trackId);
+        const target = idx + dir;
+        if (idx < 0 || target < 0 || target >= prev.song.tracks.length) return prev;
+        const copy = [...prev.song.tracks];
+        const [item] = copy.splice(idx, 1);
+        copy.splice(target, 0, item);
+        return { ...prev, song: { ...prev.song, tracks: copy } };
+      });
+    },
+    [commitProject]
+  );
+
+  const reorderPlaylistTrack = useCallback(
+    (fromTrackId: number, toTrackId: number) => {
+      if (fromTrackId === toTrackId) return;
+      commitProject((prev) => {
+        const fromIdx = prev.song.tracks.findIndex((tr) => tr.id === fromTrackId);
+        const toIdx = prev.song.tracks.findIndex((tr) => tr.id === toTrackId);
+        if (fromIdx < 0 || toIdx < 0) return prev;
+        const copy = [...prev.song.tracks];
+        const [item] = copy.splice(fromIdx, 1);
+        copy.splice(toIdx, 0, item);
+        return { ...prev, song: { ...prev.song, tracks: copy } };
+      });
+    },
+    [commitProject]
+  );
+
+  const deletePlaylistTrack = useCallback(
+    (trackId: number) => {
+      const curr = projectRef.current;
+      if (curr.song.tracks.length <= 1) {
+        showToast('Playlist must keep at least one track', 'error');
+        return;
+      }
+      const target = curr.song.tracks.find((tr) => tr.id === trackId);
+      const remaining = curr.song.tracks.filter((tr) => tr.id !== trackId);
+      commitProject((prev) => ({
+        ...prev,
+        song: {
+          ...prev.song,
+          tracks: prev.song.tracks.filter((tr) => tr.id !== trackId),
+          clips: prev.song.clips.filter((c) => c.trackId !== trackId),
+        },
+      }));
+      if (selectedPlaylistTrackId === trackId && remaining[0]) {
+        setSelectedPlaylistTrackId(remaining[0].id);
+      }
+      showToast(`Deleted "${target?.name ?? 'Track'}"`, 'info');
+    },
+    [commitProject, selectedPlaylistTrackId, showToast]
+  );
+
+  const duplicatePlaylistClip = useCallback(
+    (clipId: number): number | null => {
+      const curr = projectRef.current;
+      const clip = curr.song.clips.find((c) => c.id === clipId);
+      if (!clip) return null;
+      const newId = curr.nextId;
+      const clone: Clip = JSON.parse(JSON.stringify(clip));
+      clone.id = newId;
+      clone.startTick = clip.startTick + clip.lengthTicks;
+
+      commitProject((prev) => ({
+        ...prev,
+        nextId: prev.nextId + 1,
+        song: {
+          ...prev.song,
+          clips: [...prev.song.clips, clone],
+        },
+      }));
+      showToast('Duplicated clip');
+      return newId;
+    },
+    [commitProject, showToast]
+  );
+
+  // Project Load / Save / Presets
+  const loadPreset = useCallback(
+    (preset: 'demo' | 'khmer' | 'empty') => {
+      stopPlayback();
+      const next =
+        preset === 'demo'
+          ? createDemoProject()
+          : preset === 'khmer'
+            ? createKhmerGrooveProject()
+            : createEmptyProject();
+      commitProject(next);
+      setSelectedChannelId(next.channels[0]?.id ?? 1);
+      setSelectedMixerTrack(1);
+      showToast(`Loaded "${next.name}"`);
+    },
+    [commitProject, showToast, stopPlayback]
+  );
+
+  const exportJbeatFile = useCallback(() => {
+    const json = serializeJbeat(projectRef.current);
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    const safeName = projectRef.current.name.replace(/[^a-z0-9-_]+/gi, '_').toLowerCase() || 'jeang_beat';
+    a.download = `${safeName}.jbeat`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast(`Exported ${safeName}.jbeat`);
+  }, [showToast]);
+
+  const importJbeatFile = useCallback(
+    async (file: File) => {
+      try {
+        const text = await file.text();
+        const parsed = parseJbeat(text);
+        stopPlayback();
+        commitProject(parsed);
+        setSelectedChannelId(parsed.channels[0]?.id ?? 1);
+        showToast(`Opened "${parsed.name}" (.jbeat)`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Invalid .jbeat file', 'error');
+      }
+    },
+    [commitProject, showToast, stopPlayback]
+  );
+
+  // Global keyboard shortcuts (Space = Play/Stop, Ctrl/Cmd+Z = Undo, Ctrl/Cmd+Shift+Z = Redo)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      if (e.code === 'Space') {
+        e.preventDefault();
+        togglePlay();
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) redo();
+        else undo();
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        redo();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [redo, togglePlay, undo]);
+
+  return {
+    project,
+    commitProject,
+    undo,
+    redo,
+    canUndo: undoStack.length > 0,
+    canRedo: redoStack.length > 0,
+    activeView,
+    setActiveView,
+    selectedChannelId,
+    setSelectedChannelId,
+    selectedPlaylistTrackId,
+    setSelectedPlaylistTrackId,
+    selectedMixerTrack,
+    setSelectedMixerTrack,
+    editingChannelId,
+    setEditingChannelId,
+    isPlaying,
+    isRecording,
+    countInBeat,
+    playMode,
+    setPlayMode,
+    metronome,
+    setMetronome: setMetronomeState,
+    playheadTick,
+    togglePlay,
+    stopPlayback,
+    seekTo,
+    toggleRecord,
+    recordLiveHit,
+    browserOpen,
+    setBrowserOpen,
+    performPadsOpen,
+    setPerformPadsOpen,
+    exportModalOpen,
+    setExportModalOpen,
+    favorites,
+    toggleFavorite,
+    importProgress,
+    importAudioFiles,
+    removeSoundPack,
+    removeSample,
+    handleDropSoundOnChannelRack,
+    handleDropSoundOnMixerTrack,
+    handleDropSoundOnPlaylist,
+    dropFolderSamplesOnPlaylist,
+    dropExternalFilesOnPlaylist,
+    deleteChannel,
+    deletePattern,
+    renamePattern,
+    addPlaylistTrack,
+    renamePlaylistTrack,
+    recolorPlaylistTrack,
+    movePlaylistTrack,
+    reorderPlaylistTrack,
+    deletePlaylistTrack,
+    duplicatePlaylistClip,
+    loadPreset,
+    exportJbeatFile,
+    importJbeatFile,
+    toast,
+    showToast,
+  };
+}
+
+export type StudioStore = ReturnType<typeof useStudioStore>;
