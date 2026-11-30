@@ -82,6 +82,16 @@
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
+/* Accessible keyboard focus visibility across studio controls */
+button:focus-visible,
+select:focus-visible,
+a:focus-visible,
+input:not([type="range"]):focus-visible,
+[role="slider"]:focus-visible {
+  outline: 2px solid #F2B33D;
+  outline-offset: 1px;
+}
+
 /* Custom thin DAW range sliders */
 input[type="range"].jb-slider {
   -webkit-appearance: none;
@@ -91,6 +101,11 @@ input[type="range"].jb-slider {
   border-radius: 4px;
   height: 6px;
   outline: none;
+}
+
+input[type="range"].jb-slider:focus-visible {
+  outline: 2px solid #F2B33D;
+  outline-offset: 2px;
 }
 
 input[type="range"].jb-slider::-webkit-slider-thumb {

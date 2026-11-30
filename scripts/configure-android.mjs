@@ -2,20 +2,64 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
-const rootDir = process.cwd();
+function parseArgs(argv) {
+  let mode = process.env.ANDROID_BUILD_MODE || 'debug';
+  let rootDir = process.cwd();
+
+  for (const arg of argv) {
+    if (arg.startsWith('--mode=')) {
+      mode = arg.slice('--mode='.length).trim().toLowerCase();
+    } else if (arg === '--release') {
+      mode = 'release';
+    } else if (arg === '--debug') {
+      mode = 'debug';
+    } else if (arg.startsWith('--root=')) {
+      rootDir = path.resolve(arg.slice('--root='.length));
+    }
+  }
+
+  if (mode !== 'debug' && mode !== 'release') {
+    console.error(`Unsupported Android build mode "${mode}". Use --mode=debug or --mode=release.`);
+    process.exit(1);
+  }
+
+  return { mode, rootDir };
+}
+
+const { mode, rootDir } = parseArgs(process.argv.slice(2));
+const isDebug = mode === 'debug';
 const androidResDir = path.join(rootDir, 'android', 'app', 'src', 'main', 'res');
 const manifestPath = path.join(rootDir, 'android', 'app', 'src', 'main', 'AndroidManifest.xml');
+const syncedCapConfigPath = path.join(
+  rootDir,
+  'android',
+  'app',
+  'src',
+  'main',
+  'assets',
+  'capacitor.config.json'
+);
 
 if (!fs.existsSync(manifestPath)) {
   console.error('Android project not found. Run "npx cap add android" first.');
   process.exit(1);
 }
 
-// 1. Patch AndroidManifest.xml: enable auto-rotate and prevent WebView reload on orientation change
+// 1. Patch AndroidManifest.xml: auto-rotate, prevent WebView reload on orientation change,
+//    and explicitly enforce no cleartext HTTP traffic.
 let manifest = fs.readFileSync(manifestPath, 'utf8');
 
 if (!manifest.includes('android:hardwareAccelerated=')) {
   manifest = manifest.replace('<application', '<application android:hardwareAccelerated="true"');
+}
+
+if (/android:usesCleartextTraffic="[^"]*"/.test(manifest)) {
+  manifest = manifest.replace(
+    /android:usesCleartextTraffic="[^"]*"/,
+    'android:usesCleartextTraffic="false"'
+  );
+} else {
+  manifest = manifest.replace('<application', '<application android:usesCleartextTraffic="false"');
 }
 
 const configChangesValue =
@@ -46,9 +90,34 @@ if (/android:screenOrientation="[^"]*"/.test(manifest)) {
 }
 
 fs.writeFileSync(manifestPath, manifest, 'utf8');
-console.log('Configured AndroidManifest.xml (auto-rotate + seamless WebView configChanges).');
+console.log(
+  `Configured AndroidManifest.xml (${mode} mode: auto-rotate, configChanges, usesCleartextTraffic=false).`
+);
 
-// 2. Patch dark obsidian studio theme colors (#0F1115) for launch & system bars
+// 2. Patch synced Capacitor Android runtime config strictly by build mode:
+//    - Mixed content is always disabled (all app assets and user audio are local/HTTPS).
+//    - WebView remote debugging is enabled ONLY for debug builds and disabled for release.
+if (fs.existsSync(syncedCapConfigPath)) {
+  try {
+    const capCfg = JSON.parse(fs.readFileSync(syncedCapConfigPath, 'utf8'));
+    capCfg.android = {
+      ...(capCfg.android || {}),
+      backgroundColor: '#0F1115',
+      allowMixedContent: false,
+      captureInput: true,
+      webContentsDebuggingEnabled: isDebug,
+    };
+    fs.writeFileSync(syncedCapConfigPath, `${JSON.stringify(capCfg, null, 2)}\n`, 'utf8');
+    console.log(
+      `Configured synced Capacitor Android config (${mode} mode: allowMixedContent=false, webContentsDebuggingEnabled=${isDebug}).`
+    );
+  } catch (err) {
+    console.error('Failed to update synced android capacitor.config.json:', err);
+    process.exit(1);
+  }
+}
+
+// 3. Patch dark obsidian studio theme colors (#0F1115) for launch & system bars
 const colorsPath = path.join(androidResDir, 'values', 'colors.xml');
 const darkColorsXml = `<?xml version="1.0" encoding="utf-8"?>
 <resources>
@@ -74,7 +143,7 @@ if (fs.existsSync(stylesPath)) {
 }
 console.log('Configured dark obsidian Android theme (#0F1115).');
 
-// 3. Optionally convert project favicon into valid PNG Android launcher icons (verified PNG header)
+// 4. Optionally convert project favicon into valid PNG Android launcher icons (verified PNG header)
 const iconCandidates = [
   path.join(rootDir, 'public', 'favicon.ico'),
   path.join(rootDir, 'favicon.ico'),

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import { X, Volume2, Music2, Trash2, Eraser, Sparkles } from 'lucide-react';
 import {
   DRUM_SOUNDS,
@@ -18,6 +18,7 @@ import {
 } from '../model/operations';
 import { StudioStore } from '../store/useStudioStore';
 import { audioEngine } from '../audio/audioEngine';
+import { useModalFocus } from './ui/useModalFocus';
 
 interface ChannelSettingsModalProps {
   store: StudioStore;
@@ -36,8 +37,14 @@ export const ChannelSettingsModal: React.FC<ChannelSettingsModalProps> = ({ stor
     showToast,
   } = store;
 
-  if (editingChannelId === null) return null;
-  const channel = project.channels.find((c) => c.id === editingChannelId);
+  const modalRef = useRef<HTMLDivElement | null>(null);
+  const channel =
+    editingChannelId !== null
+      ? project.channels.find((c) => c.id === editingChannelId) ?? null
+      : null;
+
+  useModalFocus(Boolean(channel), modalRef, () => setEditingChannelId(null));
+
   if (!channel) return null;
 
   const pattern = getActivePattern(project);
@@ -75,15 +82,24 @@ export const ChannelSettingsModal: React.FC<ChannelSettingsModalProps> = ({ stor
       onClick={() => setEditingChannelId(null)}
     >
       <div
+        ref={modalRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="channel-settings-modal-title"
+        tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
-        className="w-full sm:max-w-md max-h-[88dvh] bg-[#181B22] border-t sm:border border-[#2E3342] rounded-t-2xl sm:rounded-xl shadow-2xl flex flex-col overflow-hidden"
+        className="w-full sm:max-w-md max-h-[88dvh] bg-[#181B22] border-t sm:border border-[#2E3342] rounded-t-2xl sm:rounded-xl shadow-2xl flex flex-col overflow-hidden focus:outline-none"
       >
         {/* Header */}
         <div className="px-4 py-3 bg-[#14171D] border-b border-[#2E3342] flex items-center justify-between gap-2 shrink-0">
+          <h2 id="channel-settings-modal-title" className="sr-only">
+            Channel Settings for {channel.name}
+          </h2>
           <div className="flex items-center gap-2 min-w-0 flex-1">
             <span className="w-2.5 h-6 rounded-xs shrink-0" style={{ backgroundColor: col }} />
             <input
               type="text"
+              aria-label="Channel name"
               value={channel.name}
               onChange={(e) => updateChannel({ name: e.target.value }, false)}
               className="bg-[#0F1115] border border-[#2E3342] rounded px-2 py-1.5 text-sm font-semibold text-[#E8EAF0] focus:outline-none focus:border-[#F2B33D] flex-1 min-w-0"
@@ -91,14 +107,15 @@ export const ChannelSettingsModal: React.FC<ChannelSettingsModalProps> = ({ stor
           </div>
           <button
             onClick={audition}
-            className="h-8 px-3 rounded bg-[#F2B33D] hover:bg-[#F5C05B] text-[#1A1400] text-xs font-semibold flex items-center gap-1 shrink-0"
+            className="h-8 px-3 rounded bg-[#F2B33D] hover:bg-[#F5C05B] text-[#1A1400] text-xs font-semibold flex items-center gap-1 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
           >
             <Volume2 className="w-3.5 h-3.5" />
             Test
           </button>
           <button
             onClick={() => setEditingChannelId(null)}
-            className="w-8 h-8 rounded flex items-center justify-center text-[#9AA1B2] hover:text-[#E8EAF0] hover:bg-[#222632] shrink-0"
+            aria-label="Close channel settings"
+            className="w-8 h-8 rounded flex items-center justify-center text-[#9AA1B2] hover:text-[#E8EAF0] hover:bg-[#222632] shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F2B33D]"
           >
             <X className="w-4 h-4" />
           </button>

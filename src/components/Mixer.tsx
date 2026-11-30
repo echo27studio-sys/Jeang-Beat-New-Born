@@ -410,6 +410,12 @@ export const Mixer: React.FC<MixerProps> = ({ store }) => {
             defaultValue={0}
             bipolar
             accentColor="#3DD6C6"
+            ariaLabel={`${track.name} Pan`}
+            ariaValueText={
+              Math.abs(track.pan) < 0.01
+                ? 'Center'
+                : `${Math.round(Math.abs(track.pan) * 100)}% ${track.pan < 0 ? 'Left' : 'Right'}`
+            }
             title={`Pan: ${Math.round(track.pan * 100)}%`}
             onChange={(v) => updateTrack(track.index, (t) => ({ ...t, pan: v }), false)}
           />
@@ -666,6 +672,8 @@ export const Mixer: React.FC<MixerProps> = ({ store }) => {
                           min={0}
                           max={1}
                           defaultValue={def.defaultMix}
+                          ariaLabel={`${def.label} Wet/Dry Mix`}
+                          ariaValueText={`${Math.round(slot.mix * 100)}%`}
                           title={`Mix: ${Math.round(slot.mix * 100)}%`}
                           onChange={(v) => updateSlot(slot.id, (s) => ({ ...s, mix: v }), false)}
                         />
@@ -854,6 +862,9 @@ export const Mixer: React.FC<MixerProps> = ({ store }) => {
                         max={1}
                         defaultValue={0}
                         accentColor="#3DD6C6"
+                        ariaLabel={`Send ${selectedTrack.name} to ${target?.name ?? `Ins ${targetIdx}`}`}
+                        ariaValueText={`${Math.round(current * 100)}%`}
+                        title={`Send level: ${Math.round(current * 100)}%`}
                         onChange={(v) => toggleOrSetSend(targetIdx, v)}
                       />
                     </div>

@@ -9,6 +9,8 @@ interface KnobProps {
   bipolar?: boolean;
   accentColor?: string;
   label?: string;
+  ariaLabel?: string;
+  ariaValueText?: string;
   valueDisplay?: string;
   onChange: (value: number) => void;
   title?: string;
@@ -23,12 +25,15 @@ export const Knob: React.FC<KnobProps> = ({
   bipolar = false,
   accentColor = '#F2B33D',
   label,
+  ariaLabel,
+  ariaValueText,
   valueDisplay,
   onChange,
   title,
 }) => {
   const dragRef = useRef<{ startY: number; startVal: number } | null>(null);
-  const norm = Math.max(0, Math.min(1, (value - min) / Math.max(0.0001, max - min)));
+  const span = Math.max(0.0001, max - min);
+  const norm = Math.max(0, Math.min(1, (value - min) / span));
 
   const startAngle = -135;
   const endAngle = 135;
@@ -55,10 +60,24 @@ export const Knob: React.FC<KnobProps> = ({
   const arcEnd = angle;
   const pointer = polar(angle, 10.5);
 
+  const clampValue = (v: number) => Math.max(min, Math.min(max, v));
+
+  const resetToDefault = () => {
+    if (defaultValue !== undefined) {
+      onChange(clampValue(defaultValue));
+    } else if (bipolar) {
+      onChange((min + max) / 2);
+    } else {
+      onChange(min);
+    }
+  };
+
   const handlePointerDown = (e: React.PointerEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    const el = e.currentTarget as HTMLElement;
+    el.focus();
+    el.setPointerCapture(e.pointerId);
     dragRef.current = { startY: e.clientY, startVal: value };
   };
 
@@ -66,9 +85,8 @@ export const Knob: React.FC<KnobProps> = ({
     if (!dragRef.current) return;
     const dy = dragRef.current.startY - e.clientY;
     const sensitivity = e.shiftKey ? 360 : 120;
-    const delta = (dy / sensitivity) * (max - min);
-    const next = Math.max(min, Math.min(max, dragRef.current.startVal + delta));
-    onChange(next);
+    const delta = (dy / sensitivity) * span;
+    onChange(clampValue(dragRef.current.startVal + delta));
   };
 
   const handlePointerUp = () => {
@@ -77,34 +95,75 @@ export const Knob: React.FC<KnobProps> = ({
 
   const handleDoubleClick = (e: React.MouseEvent) => {
     e.stopPropagation();
-    if (defaultValue !== undefined) {
-      onChange(defaultValue);
-    } else if (bipolar) {
-      onChange((min + max) / 2);
+    resetToDefault();
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent) => {
+    const fineStep = span * 0.01;
+    const coarseStep = span * 0.05;
+    const pageStep = span * 0.1;
+    const step = e.shiftKey ? fineStep : coarseStep;
+
+    let next: number | null = null;
+    if (e.key === 'ArrowUp' || e.key === 'ArrowRight') {
+      next = clampValue(value + step);
+    } else if (e.key === 'ArrowDown' || e.key === 'ArrowLeft') {
+      next = clampValue(value - step);
+    } else if (e.key === 'PageUp') {
+      next = clampValue(value + pageStep);
+    } else if (e.key === 'PageDown') {
+      next = clampValue(value - pageStep);
+    } else if (e.key === 'Home') {
+      next = min;
+    } else if (e.key === 'End') {
+      next = max;
+    } else if (e.key === 'Backspace' || e.key === 'Delete') {
+      e.preventDefault();
+      e.stopPropagation();
+      resetToDefault();
+      return;
+    }
+
+    if (next !== null) {
+      e.preventDefault();
+      e.stopPropagation();
+      onChange(next);
     }
   };
+
+  const computedAriaLabel = ariaLabel ?? label ?? title ?? 'Control';
+  const computedValueText =
+    ariaValueText ??
+    valueDisplay ??
+    (bipolar
+      ? value === 0
+        ? 'Center'
+        : `${Math.round(Math.abs(value) * 100)}% ${value < 0 ? 'Left' : 'Right'}`
+      : `${Math.round(norm * 100)}%`);
 
   return (
     <div
       className="inline-flex flex-col items-center gap-0.5 select-none shrink-0"
-      title={title ?? (label ? `${label}: ${valueDisplay ?? value.toFixed(2)}` : undefined)}
+      title={title ?? (label ? `${label}: ${valueDisplay ?? computedValueText}` : computedAriaLabel)}
     >
       <div
         role="slider"
         tabIndex={0}
-        aria-label={label ?? 'Knob'}
+        aria-label={computedAriaLabel}
         aria-valuemin={min}
         aria-valuemax={max}
         aria-valuenow={Number(value.toFixed(3))}
+        aria-valuetext={computedValueText}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
         onDoubleClick={handleDoubleClick}
+        onKeyDown={handleKeyDown}
         style={{ width: size, height: size }}
-        className="cursor-ns-resize touch-none rounded-full focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#F2B33D] transition-transform active:scale-95"
+        className="cursor-ns-resize touch-none rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F2B33D] focus-visible:ring-offset-1 focus-visible:ring-offset-[#14171D] transition-transform active:scale-95"
       >
-        <svg viewBox="0 0 40 40" className="w-full h-full overflow-visible">
+        <svg viewBox="0 0 40 40" className="w-full h-full overflow-visible" aria-hidden="true">
           {/* Background track arc */}
           <path
             d={describeArc(startAngle, endAngle)}

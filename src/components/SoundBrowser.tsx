@@ -657,7 +657,12 @@ export const SoundBrowser: React.FC<SoundBrowserProps> = ({ store }) => {
 
         {/* Live Folder / Batch Import Progress */}
         {importProgress && (
-          <div className="px-2.5 py-2 bg-[#181B22] border-b border-[#2E3342] space-y-1 shrink-0">
+          <div
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+            className="px-2.5 py-2 bg-[#181B22] border-b border-[#2E3342] space-y-1 shrink-0"
+          >
             <div className="flex items-center justify-between text-[11px]">
               <span className="text-[#E8EAF0] truncate font-medium">
                 Importing {importProgress.label}
@@ -666,7 +671,14 @@ export const SoundBrowser: React.FC<SoundBrowserProps> = ({ store }) => {
                 {importProgress.done}/{importProgress.total}
               </span>
             </div>
-            <div className="h-1.5 bg-[#0F1115] rounded-xs overflow-hidden">
+            <div
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={Math.max(1, importProgress.total)}
+              aria-valuenow={importProgress.done}
+              aria-label={`Importing ${importProgress.label}`}
+              className="h-1.5 bg-[#0F1115] rounded-xs overflow-hidden"
+            >
               <div
                 className="h-full bg-[#F2B33D] transition-all duration-150"
                 style={{

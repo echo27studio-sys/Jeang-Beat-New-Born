@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Play,
+  Pause,
   Square,
   Circle,
   Undo2,
@@ -25,6 +26,7 @@ import {
   Trash2,
   Pencil,
   Check,
+  HelpCircle,
 } from 'lucide-react';
 import {
   MAX_TEMPO,
@@ -75,6 +77,8 @@ export const TransportBar: React.FC<TransportBarProps> = ({ store }) => {
     performPadsOpen,
     setPerformPadsOpen,
     setExportModalOpen,
+    quickStartOpen,
+    setQuickStartOpen,
     loadPreset,
     exportJbeatFile,
     importJbeatFile,
@@ -353,25 +357,44 @@ export const TransportBar: React.FC<TransportBarProps> = ({ store }) => {
             </button>
           </div>
 
-          {/* Play / Stop / Record */}
+          {/* Play / Pause / Stop / Record */}
           <div className="flex items-center gap-0.5 bg-[#181B22] border border-[#2E3342] rounded-md p-0.5 shrink-0">
             <button
               onClick={togglePlay}
-              title="Play / Pause (Space)"
-              aria-label="Play or Pause"
-              className={`h-8 w-9 md:h-7 md:w-8 rounded flex items-center justify-center transition-colors ${
+              title={
+                isPlaying
+                  ? 'Pause at current position (Space)'
+                  : playheadTick > 0
+                    ? `Resume from ${formatTickPosition(playheadTick)} (Space)`
+                    : 'Play (Space)'
+              }
+              aria-label={
+                isPlaying
+                  ? 'Pause playback'
+                  : playheadTick > 0
+                    ? 'Resume playback'
+                    : 'Play'
+              }
+              aria-pressed={isPlaying}
+              className={`h-8 w-9 md:h-7 md:w-8 rounded flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F2B33D] ${
                 isPlaying
                   ? 'bg-[#4CD964] text-[#081A0C]'
-                  : 'text-[#E8EAF0] hover:bg-[#222632]'
+                  : playheadTick > 0
+                    ? 'bg-[#F2B33D]/20 text-[#F2B33D] ring-1 ring-inset ring-[#F2B33D]/60 hover:bg-[#F2B33D]/30'
+                    : 'text-[#E8EAF0] hover:bg-[#222632]'
               }`}
             >
-              <Play className="w-3.5 h-3.5 fill-current" />
+              {isPlaying ? (
+                <Pause className="w-3.5 h-3.5 fill-current" />
+              ) : (
+                <Play className="w-3.5 h-3.5 fill-current" />
+              )}
             </button>
             <button
               onClick={stopPlayback}
-              title="Stop & Reset"
-              aria-label="Stop"
-              className="h-8 w-8 md:h-7 md:w-7 rounded flex items-center justify-center text-[#9AA1B2] hover:text-[#E8EAF0] hover:bg-[#222632] transition-colors"
+              title="Stop & Reset to Bar 1"
+              aria-label="Stop and reset to start"
+              className="h-8 w-8 md:h-7 md:w-7 rounded flex items-center justify-center text-[#9AA1B2] hover:text-[#E8EAF0] hover:bg-[#222632] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F2B33D]"
             >
               <Square className="w-3 h-3 fill-current" />
             </button>
@@ -844,11 +867,26 @@ export const TransportBar: React.FC<TransportBarProps> = ({ store }) => {
           {/* Desktop Export WAV CTA */}
           <button
             onClick={() => setExportModalOpen(true)}
-            className="hidden md:flex h-8 px-2.5 bg-[#F2B33D] hover:bg-[#F5C05B] text-[#1A1400] font-semibold text-xs rounded-md items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+            className="hidden md:flex h-8 px-2.5 bg-[#F2B33D] hover:bg-[#F5C05B] text-[#1A1400] font-semibold text-xs rounded-md items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
           >
             <FileAudio className="w-3.5 h-3.5 shrink-0" />
             <span className="hidden 2xl:inline">Export WAV</span>
             <span className="2xl:hidden">WAV</span>
+          </button>
+
+          {/* Compact Quick-Start Help Toggle */}
+          <button
+            onClick={() => setQuickStartOpen(!quickStartOpen)}
+            title="Toggle Quick-Start Guide"
+            aria-label="Toggle Quick-Start Guide"
+            aria-pressed={quickStartOpen}
+            className={`hidden md:flex h-8 w-8 rounded-md border items-center justify-center transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F2B33D] ${
+              quickStartOpen
+                ? 'bg-[#F2B33D]/20 border-[#F2B33D] text-[#F2B33D]'
+                : 'bg-[#181B22] border-[#2E3342] text-[#9AA1B2] hover:text-[#E8EAF0] hover:bg-[#222632]'
+            }`}
+          >
+            <HelpCircle className="w-4 h-4" />
           </button>
 
           {/* Mobile & Compact Tablet Overflow Studio Menu Trigger (< xl) */}
@@ -856,7 +894,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({ store }) => {
             onClick={() => setMobileMenuOpen(true)}
             aria-label="Open Studio Menu"
             title="Studio Menu (Pattern, Pads, Metronome, File, Export)"
-            className="relative xl:hidden h-9 w-9 md:h-8 md:w-8 rounded-md bg-[#181B22] hover:bg-[#222632] border border-[#2E3342] text-[#E8EAF0] flex items-center justify-center shrink-0"
+            className="relative xl:hidden h-9 w-9 md:h-8 md:w-8 rounded-md bg-[#181B22] hover:bg-[#222632] border border-[#2E3342] text-[#E8EAF0] flex items-center justify-center shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F2B33D]"
           >
             <MoreHorizontal className="w-4 h-4 text-[#F2B33D]" />
             {(metronome || performPadsOpen) && (
@@ -967,6 +1005,16 @@ export const TransportBar: React.FC<TransportBarProps> = ({ store }) => {
                     <span>Redo</span>
                   </button>
                 </div>
+                <button
+                  onClick={() => {
+                    setQuickStartOpen(!quickStartOpen);
+                    setMobileMenuOpen(false);
+                  }}
+                  className="w-full h-9 rounded-md bg-[#181B22] border border-[#2E3342] text-xs text-[#F2B33D] flex items-center justify-center gap-1.5"
+                >
+                  <HelpCircle className="w-3.5 h-3.5" />
+                  <span>{quickStartOpen ? 'Hide Quick-Start Bar' : 'Show Quick-Start Guide'}</span>
+                </button>
               </div>
 
               {/* Pattern Switcher */}

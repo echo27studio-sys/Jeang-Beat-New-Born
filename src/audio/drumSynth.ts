@@ -1,13 +1,30 @@
 import { DrumSound, Instrument, ROOT_PITCH, Waveform } from '../model/types';
 
 export interface ActiveVoiceHandle {
-  stop: (time: number) => void;
+  stop: (time: number, immediate?: boolean) => void;
   glideTo?: (freq: number, startTime: number, duration: number) => void;
   startTime: number;
   endTime: number;
 }
 
 const noiseCache = new WeakMap<BaseAudioContext, AudioBuffer>();
+
+function safeStopSource(node: AudioScheduledSourceNode, stopTime: number): void {
+  try {
+    node.stop(Math.max(0, stopTime));
+  } catch {
+    // already stopped or not started
+  }
+}
+
+function safeDisconnect(node: AudioNode | null | undefined): void {
+  if (!node) return;
+  try {
+    node.disconnect();
+  } catch {
+    // already disconnected
+  }
+}
 
 export function getNoiseBuffer(ctx: BaseAudioContext): AudioBuffer {
   const existing = noiseCache.get(ctx);
@@ -101,55 +118,77 @@ export function triggerInstrumentVoice(
 
   // Optional per-note stereo panner
   let targetNode: AudioNode = destination;
+  let notePanner: StereoPannerNode | null = null;
   if (Math.abs(safePan) > 0.02 && typeof ctx.createStereoPanner === 'function') {
-    const panner = ctx.createStereoPanner();
-    panner.pan.setValueAtTime(safePan, time);
-    panner.connect(destination);
-    targetNode = panner;
+    notePanner = ctx.createStereoPanner();
+    notePanner.pan.setValueAtTime(safePan, time);
+    notePanner.connect(destination);
+    targetNode = notePanner;
   }
+
+  const wrapPannerCleanup = (handle: ActiveVoiceHandle): ActiveVoiceHandle => {
+    if (!notePanner) return handle;
+    const pannerRef = notePanner;
+    return {
+      ...handle,
+      stop: (t, immediate = false) => {
+        handle.stop(t, immediate);
+        if (immediate) {
+          safeDisconnect(pannerRef);
+        }
+      },
+    };
+  };
 
   switch (instrument?.type) {
     case 'drum':
-      return triggerDrum(
-        ctx,
-        targetNode,
-        instrument.sound,
-        time,
-        safeVel,
-        (Number.isFinite(instrument.tune) ? instrument.tune : 0) +
-          (safePitch - ROOT_PITCH) +
-          safeFine / 100,
-        Number.isFinite(instrument.decay) ? instrument.decay : 0.85
+      return wrapPannerCleanup(
+        triggerDrum(
+          ctx,
+          targetNode,
+          instrument.sound,
+          time,
+          safeVel,
+          (Number.isFinite(instrument.tune) ? instrument.tune : 0) +
+            (safePitch - ROOT_PITCH) +
+            safeFine / 100,
+          Number.isFinite(instrument.decay) ? instrument.decay : 0.85
+        )
       );
 
     case 'bass808':
-      return trigger808(
-        ctx,
-        targetNode,
-        time,
-        safeDur,
-        midiToFreq(safePitch + (Number.isFinite(instrument.tune) ? instrument.tune : 0), safeFine),
-        safeVel,
-        Number.isFinite(instrument.decay) ? instrument.decay : 1.0,
-        Number.isFinite(instrument.drive) ? instrument.drive : 0.3,
-        Number.isFinite(instrument.punch) ? instrument.punch : 0.4,
-        Number.isFinite(instrument.glide) ? instrument.glide : 0.08
+      return wrapPannerCleanup(
+        trigger808(
+          ctx,
+          targetNode,
+          time,
+          safeDur,
+          midiToFreq(safePitch + (Number.isFinite(instrument.tune) ? instrument.tune : 0), safeFine),
+          safeVel,
+          Number.isFinite(instrument.decay) ? instrument.decay : 1.0,
+          Number.isFinite(instrument.drive) ? instrument.drive : 0.3,
+          Number.isFinite(instrument.punch) ? instrument.punch : 0.4,
+          Number.isFinite(instrument.glide) ? instrument.glide : 0.08
+        )
       );
 
     case 'synth':
-      return triggerSynth(
-        ctx,
-        targetNode,
-        time,
-        safeDur,
-        midiToFreq(safePitch, safeFine),
-        safeVel,
-        instrument
+      return wrapPannerCleanup(
+        triggerSynth(
+          ctx,
+          targetNode,
+          time,
+          safeDur,
+          midiToFreq(safePitch, safeFine),
+          safeVel,
+          instrument
+        )
       );
 
     case 'sampler': {
       const buf = sampleBuffers.get(instrument.sampleId);
       if (!buf) {
+        safeDisconnect(notePanner);
         return { stop: () => {}, startTime: time, endTime: time + 0.05 };
       }
       const src = ctx.createBufferSource();
@@ -170,26 +209,42 @@ export function triggerInstrumentVoice(
 
       src.connect(env);
       env.connect(targetNode);
+      src.onended = () => {
+        safeDisconnect(src);
+        safeDisconnect(env);
+        safeDisconnect(notePanner);
+      };
       src.start(time);
       src.stop(time + maxDur + 0.02);
 
-      return {
+      let stopped = false;
+      return wrapPannerCleanup({
         startTime: time,
         endTime: time + maxDur,
-        stop: (t) => {
+        stop: (t, immediate = false) => {
+          if (stopped) return;
+          stopped = true;
           try {
             env.gain.cancelScheduledValues(t);
-            env.gain.setValueAtTime(Math.max(0.0001, env.gain.value), t);
-            env.gain.exponentialRampToValueAtTime(0.0001, t + 0.015);
-            src.stop(t + 0.02);
+            if (immediate) {
+              env.gain.setValueAtTime(0.0001, t);
+              safeStopSource(src, t);
+              safeDisconnect(src);
+              safeDisconnect(env);
+            } else {
+              env.gain.setValueAtTime(Math.max(0.0001, env.gain.value), t);
+              env.gain.exponentialRampToValueAtTime(0.0001, t + 0.015);
+              safeStopSource(src, t + 0.02);
+            }
           } catch {
             // already stopped
           }
         },
-      };
+      });
     }
 
     default:
+      safeDisconnect(notePanner);
       return { stop: () => {}, startTime: time, endTime: time + 0.05 };
   }
 }
@@ -209,15 +264,27 @@ function triggerDrum(
   out.gain.setValueAtTime(vel, time);
   out.connect(dest);
 
-  const stoppers: (() => void)[] = [];
+  const sources: AudioScheduledSourceNode[] = [];
   let endTime = time + 0.35 * d;
+  let stopped = false;
 
-  const stopVoice = (t: number) => {
+  const stopVoice = (t: number, immediate = false) => {
+    if (stopped) return;
+    stopped = true;
     try {
       out.gain.cancelScheduledValues(t);
-      out.gain.setValueAtTime(Math.max(0.0001, out.gain.value), t);
-      out.gain.exponentialRampToValueAtTime(0.0001, t + 0.012);
-      stoppers.forEach((fn) => fn());
+      if (immediate) {
+        out.gain.setValueAtTime(0.0001, t);
+        sources.forEach((node) => {
+          safeStopSource(node, t);
+          safeDisconnect(node);
+        });
+        safeDisconnect(out);
+      } else {
+        out.gain.setValueAtTime(Math.max(0.0001, out.gain.value), t);
+        out.gain.exponentialRampToValueAtTime(0.0001, t + 0.012);
+        sources.forEach((node) => safeStopSource(node, t + 0.018));
+      }
     } catch {
       // ignore
     }
@@ -255,9 +322,7 @@ function triggerDrum(
       osc.stop(endTime + 0.02);
       clickOsc.start(time);
       clickOsc.stop(time + 0.025);
-      stoppers.push(() => {
-        try { osc.stop(ctx.currentTime + 0.02); } catch {}
-      });
+      sources.push(osc, clickOsc);
       break;
     }
 
@@ -290,6 +355,7 @@ function triggerDrum(
       oGain.connect(out);
       osc.start(time);
       osc.stop(time + 0.14 * d);
+      sources.push(noise, osc);
       break;
     }
 
@@ -318,6 +384,7 @@ function triggerDrum(
       nGain.connect(out);
       noise.start(time);
       noise.stop(endTime + 0.02);
+      sources.push(noise);
       break;
     }
 
@@ -345,6 +412,7 @@ function triggerDrum(
       nGain.connect(out);
       noise.start(time);
       noise.stop(endTime + 0.02);
+      sources.push(noise);
 
       // Crisp TR-808 metallic shimmer partials (properly gain-enveloped through mGain)
       const mGain = ctx.createGain();
@@ -359,6 +427,7 @@ function triggerDrum(
         osc.connect(mGain);
         osc.start(time);
         osc.stop(endTime + 0.01);
+        sources.push(osc);
       });
       break;
     }
@@ -376,6 +445,7 @@ function triggerDrum(
         g.connect(out);
         osc.start(time);
         osc.stop(endTime + 0.01);
+        sources.push(osc);
       });
       break;
     }
@@ -393,6 +463,7 @@ function triggerDrum(
       g.connect(out);
       osc.start(time);
       osc.stop(endTime + 0.02);
+      sources.push(osc);
       break;
     }
 
@@ -411,6 +482,7 @@ function triggerDrum(
       g.connect(out);
       noise.start(time);
       noise.stop(endTime + 0.02);
+      sources.push(noise);
       break;
     }
 
@@ -427,6 +499,7 @@ function triggerDrum(
       g.connect(out);
       osc.start(time);
       osc.stop(endTime + 0.015);
+      sources.push(osc);
       break;
     }
 
@@ -447,6 +520,7 @@ function triggerDrum(
       g.connect(out);
       noise.start(time);
       noise.stop(endTime + 0.015);
+      sources.push(noise);
       break;
     }
 
@@ -471,6 +545,7 @@ function triggerDrum(
         g.connect(out);
         osc.start(time);
         osc.stop(pEnd + 0.02);
+        sources.push(osc);
       });
       break;
     }
@@ -507,6 +582,7 @@ function triggerDrum(
       sg.connect(out);
       slap.start(time);
       slap.stop(time + 0.055);
+      sources.push(osc, slap);
       break;
     }
 
@@ -523,8 +599,16 @@ function triggerDrum(
       g.connect(out);
       osc.start(time);
       osc.stop(endTime + 0.015);
+      sources.push(osc);
       break;
     }
+  }
+
+  // Disconnect voice output automatically after primary source completes
+  if (sources.length > 0) {
+    sources[0].onended = () => {
+      safeDisconnect(out);
+    };
   }
 
   return {
@@ -589,17 +673,25 @@ function trigger808(
   lp.connect(env);
   env.connect(dest);
 
+  osc.onended = () => {
+    safeDisconnect(env);
+  };
+
   osc.start(time);
   subHarm.start(time);
   osc.stop(endTime + 0.03);
   subHarm.stop(endTime + 0.03);
 
+  let stopped = false;
   return {
     startTime: time,
     endTime,
     glideTo: (targetFreq: number, slideStart: number, slideDur: number) => {
       const f = Math.max(24, Math.min(680, targetFreq));
-      const dur = Math.max(0.015, glideTimeSec > 0.005 ? Math.min(slideDur, Math.max(glideTimeSec, slideDur * 0.85)) : slideDur);
+      const dur = Math.max(
+        0.015,
+        glideTimeSec > 0.005 ? Math.min(slideDur, Math.max(glideTimeSec, slideDur * 0.85)) : slideDur
+      );
       const startAt = Math.max(time + punchDur * 0.5, slideStart);
       try {
         osc.frequency.cancelScheduledValues(startAt);
@@ -613,13 +705,24 @@ function trigger808(
         // ignore if already finished
       }
     },
-    stop: (t: number) => {
+    stop: (t: number, immediate = false) => {
+      if (stopped) return;
+      stopped = true;
       try {
         env.gain.cancelScheduledValues(t);
-        env.gain.setValueAtTime(Math.max(0.0005, env.gain.value), t);
-        env.gain.exponentialRampToValueAtTime(0.0001, t + 0.022);
-        osc.stop(t + 0.028);
-        subHarm.stop(t + 0.028);
+        if (immediate) {
+          env.gain.setValueAtTime(0.0001, t);
+          safeStopSource(osc, t);
+          safeStopSource(subHarm, t);
+          safeDisconnect(osc);
+          safeDisconnect(subHarm);
+          safeDisconnect(env);
+        } else {
+          env.gain.setValueAtTime(Math.max(0.0005, env.gain.value), t);
+          env.gain.exponentialRampToValueAtTime(0.0001, t + 0.022);
+          safeStopSource(osc, t + 0.028);
+          safeStopSource(subHarm, t + 0.028);
+        }
       } catch {
         // ignore
       }
@@ -687,11 +790,16 @@ function triggerSynth(
   filter.connect(amp);
   amp.connect(dest);
 
+  osc1.onended = () => {
+    safeDisconnect(amp);
+  };
+
   osc1.start(time);
   osc2.start(time);
   osc1.stop(endTime + 0.03);
   osc2.stop(endTime + 0.03);
 
+  let stopped = false;
   return {
     startTime: time,
     endTime,
@@ -706,13 +814,24 @@ function triggerSynth(
         // ignore
       }
     },
-    stop: (t: number) => {
+    stop: (t: number, immediate = false) => {
+      if (stopped) return;
+      stopped = true;
       try {
         amp.gain.cancelScheduledValues(t);
-        amp.gain.setValueAtTime(Math.max(0.0005, amp.gain.value), t);
-        amp.gain.exponentialRampToValueAtTime(0.0001, t + 0.02);
-        osc1.stop(t + 0.025);
-        osc2.stop(t + 0.025);
+        if (immediate) {
+          amp.gain.setValueAtTime(0.0001, t);
+          safeStopSource(osc1, t);
+          safeStopSource(osc2, t);
+          safeDisconnect(osc1);
+          safeDisconnect(osc2);
+          safeDisconnect(amp);
+        } else {
+          amp.gain.setValueAtTime(Math.max(0.0005, amp.gain.value), t);
+          amp.gain.exponentialRampToValueAtTime(0.0001, t + 0.02);
+          safeStopSource(osc1, t + 0.025);
+          safeStopSource(osc2, t + 0.025);
+        }
       } catch {
         // ignore
       }

@@ -1,4 +1,5 @@
 import {
+  AudioClip,
   AutoPoint,
   Channel,
   Instrument,
@@ -13,6 +14,7 @@ import {
   patternLengthTicks,
   songLengthTicks,
 } from '../model/types';
+import { computeAudioClipWindow, resolveAudioClipMixerTrack } from '../model/operations';
 import { ActiveVoiceHandle, triggerInstrumentVoice } from './drumSynth';
 import { MixerGraphHandle, buildMixerGraph, mixerTopologySignature } from './mixerGraph';
 import { encodeAudioBufferToWav } from '../model/sampleDb';
@@ -23,7 +25,27 @@ interface ScheduledEvent {
   note: Note;
 }
 
-class JeangBeatAudioEngine {
+interface ActiveAudioClipHandle {
+  src: AudioBufferSourceNode;
+  gain: GainNode;
+}
+
+export interface MissingRenderSample {
+  sampleId: string;
+  name: string;
+  sources: string[];
+}
+
+export interface AudioEngineFactoryOptions {
+  createAudioContext?: () => AudioContext;
+  createOfflineAudioContext?: (
+    channels: number,
+    length: number,
+    sampleRate: number
+  ) => OfflineAudioContext;
+}
+
+export class JeangBeatAudioEngine {
   private ctx: AudioContext | null = null;
   private mixerGraph: MixerGraphHandle | null = null;
   private lastTopologySig = '';
@@ -37,23 +59,47 @@ class JeangBeatAudioEngine {
   private metronomeEnabled = false;
   private currentTick = 0;
   private nextTickTime = 0;
-  private timerId: number | null = null;
+  private timerId: ReturnType<typeof setInterval> | null = null;
 
-  // Choke group, active melodic voices, and active Playlist audio clip sources
+  // Complete active voice registry + mono/choke tracking + Playlist audio clip sources
+  private activeVoices = new Set<ActiveVoiceHandle>();
   private chokeVoices = new Map<number, ActiveVoiceHandle>();
   private channelVoices = new Map<number, ActiveVoiceHandle>();
-  private activeAudioClips = new Set<AudioBufferSourceNode>();
+  private activeAudioClips = new Set<ActiveAudioClipHandle>();
   private channelActivity = new Map<number, number>(); // channelId -> timestamp ms
+  private contextStateListeners = new Set<(state: AudioContextState) => void>();
 
   // Playhead interpolation anchor
   private anchorAudioTime = 0;
   private anchorTick = 0;
 
+  private readonly createAudioContextFn?: () => AudioContext;
+  private readonly createOfflineAudioContextFn?: (
+    channels: number,
+    length: number,
+    sampleRate: number
+  ) => OfflineAudioContext;
+
+  constructor(options?: AudioEngineFactoryOptions) {
+    this.createAudioContextFn = options?.createAudioContext;
+    this.createOfflineAudioContextFn = options?.createOfflineAudioContext;
+  }
+
   private ensureContext(): AudioContext {
     if (!this.ctx) {
-      const AudioCtx =
-        window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      this.ctx = new AudioCtx();
+      if (this.createAudioContextFn) {
+        this.ctx = this.createAudioContextFn();
+      } else {
+        const AudioCtx =
+          globalThis.AudioContext ||
+          (globalThis as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        this.ctx = new AudioCtx();
+      }
+      this.ctx.onstatechange = () => {
+        if (!this.ctx) return;
+        const nextState = this.ctx.state;
+        this.contextStateListeners.forEach((fn) => fn(nextState));
+      };
       this.previewGain = this.ctx.createGain();
       this.previewGain.gain.value = 0.85;
       this.previewGain.connect(this.ctx.destination);
@@ -67,10 +113,31 @@ class JeangBeatAudioEngine {
     return this.ctx;
   }
 
+  public onContextStateChange(listener: (state: AudioContextState) => void): () => void {
+    this.contextStateListeners.add(listener);
+    return () => {
+      this.contextStateListeners.delete(listener);
+    };
+  }
+
+  public getContextState(): AudioContextState | 'uninitialized' {
+    return this.ctx?.state ?? 'uninitialized';
+  }
+
+  public async resumeContext(): Promise<void> {
+    if (this.ctx && this.ctx.state === 'suspended') {
+      try {
+        await this.ctx.resume();
+      } catch {
+        // Ignore resume failure prior to user gesture
+      }
+    }
+  }
+
   public syncProject(project: Project, forceRebuild = false): void {
     this.project = project;
     if (forceRebuild) {
-      this.stopAllActiveVoices();
+      this.stopAllActiveVoices(true);
       this.lastTopologySig = '';
     }
     if (!this.ctx) return;
@@ -86,6 +153,8 @@ class JeangBeatAudioEngine {
 
   private rebuildMixer(project: Project, precomputedSig?: string): void {
     if (!this.ctx) return;
+    // Always stop and disconnect every live voice before tearing down the mixer graph
+    this.stopAllActiveVoices(true);
     if (this.mixerGraph) {
       this.mixerGraph.dispose();
     }
@@ -120,32 +189,132 @@ class JeangBeatAudioEngine {
     return this.sampleBuffers.get(id);
   }
 
+  public getActiveVoiceCount(): number {
+    this.pruneFinishedVoices(this.ctx?.currentTime ?? 0);
+    return this.activeVoices.size + this.activeAudioClips.size;
+  }
+
+  public getIsPlaying(): boolean {
+    return this.isPlaying;
+  }
+
+  public getCurrentTick(): number {
+    return this.currentTick;
+  }
+
+  private pruneFinishedVoices(now: number): void {
+    for (const v of this.activeVoices) {
+      if (v.endTime <= now) {
+        this.activeVoices.delete(v);
+      }
+    }
+  }
+
   private stopActiveAudioClips(): void {
-    this.activeAudioClips.forEach((src) => {
+    this.activeAudioClips.forEach(({ src, gain }) => {
       try {
         src.onended = null;
         src.stop();
-        src.disconnect();
       } catch {
         // already stopped
+      }
+      try {
+        src.disconnect();
+      } catch {
+        // ignore
+      }
+      try {
+        gain.disconnect();
+      } catch {
+        // ignore
       }
     });
     this.activeAudioClips.clear();
   }
 
-  private stopAllActiveVoices(): void {
+  private stopAllActiveVoices(immediate = true): void {
     const now = this.ctx?.currentTime ?? 0;
-    this.chokeVoices.forEach((v) => v.stop(now));
+    this.activeVoices.forEach((v) => v.stop(now, immediate));
+    this.activeVoices.clear();
+    this.chokeVoices.forEach((v) => v.stop(now, immediate));
     this.chokeVoices.clear();
-    this.channelVoices.forEach((v) => v.stop(now));
+    this.channelVoices.forEach((v) => v.stop(now, immediate));
     this.channelVoices.clear();
     this.stopActiveAudioClips();
   }
 
-  private triggerMidClipAudioAt(tick: number, audioTime: number): void {
-    if (!this.ctx || !this.mixerGraph || !this.project || this.playMode !== 'SONG') return;
-    const project = this.project;
-    const secPerTick = 60 / project.tempo / TICKS_PER_BEAT;
+  private scheduleAudioClipNode(
+    ctx: BaseAudioContext,
+    graph: MixerGraphHandle,
+    project: Project,
+    clip: AudioClip,
+    fromTick: number,
+    baseAudioTime: number,
+    liveMode: boolean,
+    maxEndTick?: number
+  ): void {
+    const buf = this.sampleBuffers.get(clip.sampleId);
+    if (!buf) return;
+
+    const effectiveClip =
+      maxEndTick !== undefined && clip.startTick + clip.lengthTicks > maxEndTick
+        ? {
+            ...clip,
+            lengthTicks: Math.max(0, maxEndTick - clip.startTick),
+          }
+        : clip;
+
+    if (effectiveClip.lengthTicks <= 0) return;
+
+    const win = computeAudioClipWindow(effectiveClip, fromTick, project.tempo, buf.duration);
+    if (!win) return;
+
+    const targetInsert = resolveAudioClipMixerTrack(project, clip);
+    const destNode =
+      graph.tracks.get(targetInsert)?.input ?? graph.tracks.get(0)?.input ?? ctx.destination;
+
+    const startTime = baseAudioTime + win.startDelaySec;
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+
+    const gain = ctx.createGain();
+    const safeGain = Number.isFinite(clip.gain) ? Math.max(0, Math.min(2, clip.gain)) : 0.9;
+    gain.gain.setValueAtTime(safeGain, startTime);
+
+    src.connect(gain);
+    gain.connect(destNode);
+
+    if (liveMode) {
+      const handle: ActiveAudioClipHandle = { src, gain };
+      this.activeAudioClips.add(handle);
+      src.onended = () => {
+        this.activeAudioClips.delete(handle);
+        try {
+          src.disconnect();
+        } catch {
+          // ignore
+        }
+        try {
+          gain.disconnect();
+        } catch {
+          // ignore
+        }
+      };
+    }
+
+    src.start(startTime, win.offsetSec, win.playDurationSec);
+    graph.triggerSidechainDuck(targetInsert, startTime, Math.min(1, safeGain));
+  }
+
+  private scheduleMidClipAudioAt(
+    ctx: BaseAudioContext,
+    graph: MixerGraphHandle,
+    project: Project,
+    tick: number,
+    audioTime: number,
+    liveMode: boolean,
+    maxEndTick?: number
+  ): void {
     const anyTrackSolo = project.song.tracks.some((tr) => tr.solo);
 
     for (const clip of project.song.clips) {
@@ -155,31 +324,16 @@ class JeangBeatAudioEngine {
 
       const clipEnd = clip.startTick + clip.lengthTicks;
       if (clip.startTick < tick && clipEnd > tick) {
-        const buf = this.sampleBuffers.get(clip.sampleId);
-        if (!buf) continue;
-        const offsetSec = (tick - clip.startTick) * secPerTick;
-        const remainingSec = (clipEnd - tick) * secPerTick;
-        if (offsetSec >= buf.duration || remainingSec <= 0.01) continue;
-
-        const src = this.ctx.createBufferSource();
-        src.buffer = buf;
-        const gain = this.ctx.createGain();
-        const safeGain = Number.isFinite(clip.gain) ? Math.max(0, Math.min(2, clip.gain)) : 0.9;
-        gain.gain.setValueAtTime(safeGain, audioTime);
-        const masterIn = this.mixerGraph.tracks.get(0)?.input ?? this.ctx.destination;
-        src.connect(gain);
-        gain.connect(masterIn);
-        const playDur = Math.min(buf.duration - offsetSec, remainingSec);
-        this.activeAudioClips.add(src);
-        src.onended = () => {
-          this.activeAudioClips.delete(src);
-          try {
-            gain.disconnect();
-          } catch {
-            // ignore
-          }
-        };
-        src.start(audioTime, offsetSec, playDur);
+        this.scheduleAudioClipNode(
+          ctx,
+          graph,
+          project,
+          clip,
+          tick,
+          audioTime,
+          liveMode,
+          maxEndTick
+        );
       }
     }
   }
@@ -188,8 +342,11 @@ class JeangBeatAudioEngine {
     if (this.playMode === mode) return;
     this.playMode = mode;
     if (this.isPlaying) {
-      this.stopAllActiveVoices();
+      this.stopAllActiveVoices(true);
       this.seekTick(0);
+    } else {
+      this.currentTick = 0;
+      this.anchorTick = 0;
     }
   }
 
@@ -197,53 +354,90 @@ class JeangBeatAudioEngine {
     this.metronomeEnabled = enabled;
   }
 
-  public start(startTick = 0): void {
+  public start(startTick?: number): void {
     const ctx = this.ensureContext();
     if (!this.project) return;
     if (!this.mixerGraph) {
       this.rebuildMixer(this.project);
     }
 
+    const resolvedStartTick = Math.max(0, Math.floor(startTick ?? this.currentTick));
     this.stopSchedulerOnly();
-    this.stopAllActiveVoices();
+    this.stopAllActiveVoices(true);
     this.isPlaying = true;
-    this.currentTick = Math.max(0, Math.floor(startTick));
+    this.currentTick = resolvedStartTick;
     this.nextTickTime = ctx.currentTime + 0.03;
     this.anchorAudioTime = this.nextTickTime;
     this.anchorTick = this.currentTick;
 
     if (this.playMode === 'SONG' && this.currentTick > 0) {
-      this.triggerMidClipAudioAt(this.currentTick, this.nextTickTime);
+      this.scheduleMidClipAudioAt(
+        ctx,
+        this.mixerGraph!,
+        this.project,
+        this.currentTick,
+        this.nextTickTime,
+        true
+      );
     }
 
-    this.timerId = window.setInterval(() => this.schedulerTick(), 22);
+    this.timerId = globalThis.setInterval(() => this.schedulerTick(), 22);
     this.schedulerTick();
   }
 
+  /**
+   * Pauses playback at the exact live playhead tick without resetting to bar 1.
+   */
+  public pause(): number {
+    const pausedTick = this.isPlaying ? Math.max(0, Math.floor(this.getPlayheadTick())) : this.currentTick;
+    this.stopSchedulerOnly();
+    this.isPlaying = false;
+    this.currentTick = pausedTick;
+    this.anchorTick = pausedTick;
+    this.stopAllActiveVoices(true);
+    return pausedTick;
+  }
+
+  /**
+   * Stops playback and resets playhead position to bar 1 (tick 0).
+   */
   public stop(): void {
     this.stopSchedulerOnly();
     this.isPlaying = false;
     this.currentTick = 0;
     this.anchorTick = 0;
-    this.stopAllActiveVoices();
+    this.stopAllActiveVoices(true);
   }
 
   public seekTick(tick: number): void {
-    this.stopAllActiveVoices();
+    this.stopAllActiveVoices(true);
     this.currentTick = Math.max(0, Math.floor(tick));
+    this.anchorTick = this.currentTick;
     if (this.ctx) {
       this.nextTickTime = this.ctx.currentTime + 0.025;
       this.anchorAudioTime = this.nextTickTime;
-      this.anchorTick = this.currentTick;
-      if (this.isPlaying && this.playMode === 'SONG' && this.currentTick > 0) {
-        this.triggerMidClipAudioAt(this.currentTick, this.nextTickTime);
+      if (
+        this.isPlaying &&
+        this.playMode === 'SONG' &&
+        this.project &&
+        this.mixerGraph &&
+        this.currentTick > 0
+      ) {
+        this.scheduleMidClipAudioAt(
+          this.ctx,
+          this.mixerGraph,
+          this.project,
+          this.currentTick,
+          this.nextTickTime,
+          true
+        );
       }
     }
   }
 
   private stopSchedulerOnly(): void {
     if (this.timerId !== null) {
-      clearInterval(this.timerId);
+      globalThis.clearInterval(this.timerId);
       this.timerId = null;
     }
   }
@@ -298,7 +492,7 @@ class JeangBeatAudioEngine {
         sampleBuffers: this.sampleBuffers,
       });
 
-      this.registerChokeAndVoice(channel, handle, ctx.currentTime);
+      this.registerChokeAndVoice(channel, handle, ctx.currentTime, true);
       this.channelActivity.set(channel.id, performance.now());
       this.mixerGraph?.triggerSidechainDuck(channel.mixerTrack, ctx.currentTime, velocity / 127);
     } catch {
@@ -313,7 +507,7 @@ class JeangBeatAudioEngine {
     const ctx = this.ensureContext();
     if (!this.previewGain) return;
     if (this.previewVoice) {
-      this.previewVoice.stop(ctx.currentTime);
+      this.previewVoice.stop(ctx.currentTime, true);
     }
     try {
       this.previewVoice = triggerInstrumentVoice(ctx, this.previewGain, instrument, {
@@ -330,7 +524,10 @@ class JeangBeatAudioEngine {
   }
 
   public auditionSample(sampleId: string): void {
-    this.auditionInstrument({ type: 'sampler', sampleId, rootPitch: ROOT_PITCH, tune: 0, decay: 1 }, ROOT_PITCH);
+    this.auditionInstrument(
+      { type: 'sampler', sampleId, rootPitch: ROOT_PITCH, tune: 0, decay: 1 },
+      ROOT_PITCH
+    );
   }
 
   private getLoopRange(project: Project): { start: number; end: number } {
@@ -359,7 +556,16 @@ class JeangBeatAudioEngine {
       const sliceStart = this.currentTick;
       const sliceEnd = sliceStart + tickQuantum;
 
-      this.scheduleSlice(this.ctx, this.mixerGraph!, this.project, sliceStart, sliceEnd, this.nextTickTime, secPerTick, true);
+      this.scheduleSlice(
+        this.ctx,
+        this.mixerGraph!,
+        this.project,
+        sliceStart,
+        sliceEnd,
+        this.nextTickTime,
+        secPerTick,
+        true
+      );
 
       this.currentTick += tickQuantum;
       this.nextTickTime += tickQuantum * secPerTick;
@@ -368,6 +574,17 @@ class JeangBeatAudioEngine {
         this.currentTick = range.start;
         this.anchorTick = range.start;
         this.anchorAudioTime = this.nextTickTime;
+        if (this.playMode === 'SONG' && range.start > 0 && this.mixerGraph) {
+          this.scheduleMidClipAudioAt(
+            this.ctx,
+            this.mixerGraph,
+            this.project,
+            range.start,
+            this.nextTickTime,
+            true,
+            range.end
+          );
+        }
       }
     }
   }
@@ -391,20 +608,33 @@ class JeangBeatAudioEngine {
     return bus.input;
   }
 
-  private registerChokeAndVoice(channel: Channel, handle: ActiveVoiceHandle, time: number): void {
+  private registerChokeAndVoice(
+    channel: Channel,
+    handle: ActiveVoiceHandle,
+    time: number,
+    trackGlobally = true
+  ): void {
+    if (trackGlobally) {
+      this.pruneFinishedVoices(this.ctx?.currentTime ?? time);
+      this.activeVoices.add(handle);
+    }
+
     if (channel.instrument.type === 'drum' && channel.instrument.chokeGroup > 0) {
       const prev = this.chokeVoices.get(channel.instrument.chokeGroup);
       if (prev && prev.endTime > time) {
-        prev.stop(time);
+        prev.stop(time, false);
+        this.activeVoices.delete(prev);
       }
       this.chokeVoices.set(channel.instrument.chokeGroup, handle);
     }
     if (channel.instrument.type === 'bass808') {
       const prev = this.channelVoices.get(channel.id);
       if (prev && prev.endTime > time) {
-        prev.stop(time);
+        prev.stop(time, false);
+        this.activeVoices.delete(prev);
       }
     }
+    // Store latest voice for FL slide-note glide targeting (older overlapping voices remain tracked in activeVoices)
     this.channelVoices.set(channel.id, handle);
   }
 
@@ -417,7 +647,8 @@ class JeangBeatAudioEngine {
     sliceAudioTime: number,
     secPerTick: number,
     liveMode: boolean,
-    forceMode?: PlayMode
+    forceMode?: PlayMode,
+    maxEndTick?: number
   ): void {
     const mode = forceMode ?? this.playMode;
     const anyChSolo = project.channels.some((c) => c.solo);
@@ -470,33 +701,18 @@ class JeangBeatAudioEngine {
             }
           }
         } else if (clip.type === 'audio') {
-          // Trigger Audio Clip when its startTick falls inside this slice
+          // Trigger Audio Clip when its startTick falls inside this slice using unified mixer routing & sourceOffsetSec
           if (clip.startTick >= sliceStart && clip.startTick < sliceEnd) {
-            const buf = this.sampleBuffers.get(clip.sampleId);
-            if (buf) {
-              const offset = (clip.startTick - sliceStart) * secPerTick;
-              const src = ctx.createBufferSource();
-              src.buffer = buf;
-              const gain = ctx.createGain();
-              const safeGain = Number.isFinite(clip.gain) ? Math.max(0, Math.min(2, clip.gain)) : 0.9;
-              gain.gain.setValueAtTime(safeGain, sliceAudioTime + offset);
-              const masterIn = graph.tracks.get(0)?.input ?? ctx.destination;
-              src.connect(gain);
-              gain.connect(masterIn);
-              const clipSec = Math.max(0.02, clip.lengthTicks * secPerTick);
-              if (liveMode) {
-                this.activeAudioClips.add(src);
-                src.onended = () => {
-                  this.activeAudioClips.delete(src);
-                  try {
-                    gain.disconnect();
-                  } catch {
-                    // ignore
-                  }
-                };
-              }
-              src.start(sliceAudioTime + offset, 0, Math.min(buf.duration, clipSec));
-            }
+            this.scheduleAudioClipNode(
+              ctx,
+              graph,
+              project,
+              clip,
+              sliceStart,
+              sliceAudioTime,
+              liveMode,
+              maxEndTick
+            );
           }
         } else if (clip.type === 'automation') {
           // Sample automation curve at sliceStart
@@ -529,7 +745,9 @@ class JeangBeatAudioEngine {
     }
 
     // 3. Sort events by tick, placing normal notes before FL slide notes at the same tick
-    events.sort((a, b) => a.tick - b.tick || Number(Boolean(a.note.slide)) - Number(Boolean(b.note.slide)));
+    events.sort(
+      (a, b) => a.tick - b.tick || Number(Boolean(a.note.slide)) - Number(Boolean(b.note.slide))
+    );
 
     // Fire collected notes (with swing + slide note portamento + sidechain trigger)
     for (const ev of events) {
@@ -569,12 +787,12 @@ class JeangBeatAudioEngine {
           sampleBuffers: this.sampleBuffers,
         });
 
-        this.registerChokeAndVoice(ch, handle, noteTime);
+        this.registerChokeAndVoice(ch, handle, noteTime, liveMode);
         graph.triggerSidechainDuck(ch.mixerTrack, noteTime, ev.note.velocity / 127);
 
         if (liveMode) {
           const delayMs = Math.max(0, (noteTime - ctx.currentTime) * 1000);
-          window.setTimeout(() => {
+          globalThis.setTimeout(() => {
             this.channelActivity.set(ch.id, performance.now());
           }, delayMs);
         }
@@ -615,6 +833,106 @@ class JeangBeatAudioEngine {
     osc.stop(time + 0.04);
   }
 
+  private resolveRenderRange(
+    project: Project,
+    scope: 'PAT' | 'SONG' | 'LOOP'
+  ): { startTick: number; endTick: number; mode: PlayMode } {
+    if (scope === 'PAT') {
+      const pat =
+        project.patterns.find((p) => p.id === project.currentPatternId) ?? project.patterns[0];
+      return {
+        startTick: 0,
+        endTick: pat ? patternLengthTicks(pat) : 384,
+        mode: 'PAT',
+      };
+    }
+    if (
+      scope === 'LOOP' &&
+      project.song.loopStart >= 0 &&
+      project.song.loopEnd > project.song.loopStart
+    ) {
+      return {
+        startTick: project.song.loopStart,
+        endTick: project.song.loopEnd,
+        mode: 'SONG',
+      };
+    }
+    return {
+      startTick: 0,
+      endTick: songLengthTicks(project.song),
+      mode: 'SONG',
+    };
+  }
+
+  /**
+   * Pre-export integrity check: detects any unresolved/missing audio samples used by
+   * active Sampler channels or overlapping Playlist Audio Clips in the selected render scope.
+   */
+  public getMissingRenderSamples(
+    project: Project,
+    scope: 'PAT' | 'SONG' | 'LOOP'
+  ): MissingRenderSample[] {
+    const { startTick, endTick, mode } = this.resolveRenderRange(project, scope);
+    const missingMap = new Map<string, MissingRenderSample>();
+
+    const recordMissing = (sampleId: string, fallbackName: string, sourceLabel: string) => {
+      if (!sampleId || this.sampleBuffers.has(sampleId)) return;
+      const sampleMeta = project.samples.find((s) => s.id === sampleId);
+      const name = sampleMeta?.name || fallbackName || sampleId;
+      const existing = missingMap.get(sampleId);
+      if (existing) {
+        if (!existing.sources.includes(sourceLabel)) {
+          existing.sources.push(sourceLabel);
+        }
+      } else {
+        missingMap.set(sampleId, { sampleId, name, sources: [sourceLabel] });
+      }
+    };
+
+    const anyChSolo = project.channels.some((c) => c.solo);
+    const activeSamplerChannels = project.channels.filter(
+      (c) => c.instrument.type === 'sampler' && !c.muted && (!anyChSolo || c.solo)
+    );
+
+    const inspectPatternForMissingSamplers = (pat: Pattern) => {
+      for (const ch of activeSamplerChannels) {
+        if (ch.instrument.type !== 'sampler') continue;
+        const notes = pat.notes[ch.id];
+        if (notes && notes.length > 0) {
+          recordMissing(ch.instrument.sampleId, ch.name, `Channel: ${ch.name}`);
+        }
+      }
+    };
+
+    if (mode === 'PAT') {
+      const pat =
+        project.patterns.find((p) => p.id === project.currentPatternId) ?? project.patterns[0];
+      if (pat) inspectPatternForMissingSamplers(pat);
+    } else {
+      const anyTrackSolo = project.song.tracks.some((tr) => tr.solo);
+      const checkedPatternIds = new Set<number>();
+
+      for (const clip of project.song.clips) {
+        if (clip.muted) continue;
+        const tr = project.song.tracks.find((x) => x.id === clip.trackId);
+        if (tr && (tr.muted || (anyTrackSolo && !tr.solo))) continue;
+
+        const clipEnd = clip.startTick + clip.lengthTicks;
+        if (clipEnd <= startTick || clip.startTick >= endTick) continue;
+
+        if (clip.type === 'audio') {
+          recordMissing(clip.sampleId, clip.name, `Audio Clip: ${clip.name}`);
+        } else if (clip.type === 'pattern' && !checkedPatternIds.has(clip.patternId)) {
+          checkedPatternIds.add(clip.patternId);
+          const pat = project.patterns.find((p) => p.id === clip.patternId);
+          if (pat) inspectPatternForMissingSamplers(pat);
+        }
+      }
+    }
+
+    return Array.from(missingMap.values());
+  }
+
   /**
    * Offline high-precision WAV renderer using OfflineAudioContext.
    */
@@ -630,32 +948,15 @@ class JeangBeatAudioEngine {
     options.onProgress?.(10);
     const sampleRate = 44100;
     const secPerTick = 60 / project.tempo / TICKS_PER_BEAT;
-
-    let startTick = 0;
-    let endTick = 384;
-    let mode: PlayMode = 'SONG';
-
-    if (options.scope === 'PAT') {
-      mode = 'PAT';
-      const pat =
-        project.patterns.find((p) => p.id === project.currentPatternId) ?? project.patterns[0];
-      endTick = pat ? patternLengthTicks(pat) : 384;
-    } else if (
-      options.scope === 'LOOP' &&
-      project.song.loopStart >= 0 &&
-      project.song.loopEnd > project.song.loopStart
-    ) {
-      startTick = project.song.loopStart;
-      endTick = project.song.loopEnd;
-    } else {
-      endTick = songLengthTicks(project.song);
-    }
+    const { startTick, endTick, mode } = this.resolveRenderRange(project, options.scope);
 
     const tailSec = 1.6; // allow reverb/delay tails to ring out cleanly
     const durationSec = Math.max(0.5, (endTick - startTick) * secPerTick + tailSec);
     const totalFrames = Math.ceil(durationSec * sampleRate);
 
-    const offline = new OfflineAudioContext(2, totalFrames, sampleRate);
+    const offline = this.createOfflineAudioContextFn
+      ? this.createOfflineAudioContextFn(2, totalFrames, sampleRate)
+      : new OfflineAudioContext(2, totalFrames, sampleRate);
     const offlineGraph = buildMixerGraph(offline, project.mixer, project.tempo, false);
 
     // Preserve active voice maps cleanly for offline render
@@ -665,7 +966,21 @@ class JeangBeatAudioEngine {
     this.channelVoices = new Map();
 
     try {
+      // Schedule any audio clips already in progress at loop/song startTick using exact live offset & routing logic
+      if (mode === 'SONG' && startTick > 0) {
+        this.scheduleMidClipAudioAt(
+          offline,
+          offlineGraph,
+          project,
+          startTick,
+          0,
+          false,
+          options.scope === 'LOOP' ? endTick : undefined
+        );
+      }
+
       const tickQuantum = 6;
+      const clampEnd = options.scope === 'LOOP' ? endTick : undefined;
       for (let t = startTick; t < endTick; t += tickQuantum) {
         const audioTime = (t - startTick) * secPerTick;
         this.scheduleSlice(
@@ -677,7 +992,8 @@ class JeangBeatAudioEngine {
           audioTime,
           secPerTick,
           false,
-          mode
+          mode,
+          clampEnd
         );
       }
       options.onProgress?.(45);

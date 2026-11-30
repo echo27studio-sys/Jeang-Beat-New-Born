@@ -45,7 +45,7 @@ jobs:
             npx cap add android
           fi
           npx cap sync android
-          node scripts/configure-android.mjs
+          node scripts/configure-android.mjs --mode=debug
 
       - name: Compile Android Debug APK
         working-directory: android

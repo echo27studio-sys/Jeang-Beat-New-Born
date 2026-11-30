@@ -337,6 +337,14 @@ function normalizeClip(raw: any, fallbackId: number, fallbackPatternId: number):
   if (shortType.includes('audio') || (!shortType && (raw.sampleId || raw.samplePath))) {
     const sampleId = String(raw.sampleId ?? raw.samplePath ?? raw.path ?? raw.file ?? '').trim();
     if (!sampleId) return null;
+    const rawMixerTrack =
+      raw.mixerTrack !== undefined && raw.mixerTrack !== null && raw.mixerTrack !== ''
+        ? Math.round(finiteNum(raw.mixerTrack, -1, 0, MIXER_INSERTS))
+        : undefined;
+    const rawOffset =
+      raw.sourceOffsetSec !== undefined && raw.sourceOffsetSec !== null
+        ? finiteNum(raw.sourceOffsetSec, 0, 0, 36000)
+        : undefined;
     return {
       type: 'audio',
       id,
@@ -348,6 +356,8 @@ function normalizeClip(raw: any, fallbackId: number, fallbackPatternId: number):
       gain: finiteNum(raw.gain, 0.9, 0, 2),
       color: Math.round(finiteNum(raw.color, 3, 0, 32)),
       muted,
+      ...(rawMixerTrack !== undefined && rawMixerTrack >= 0 ? { mixerTrack: rawMixerTrack } : {}),
+      ...(rawOffset !== undefined && rawOffset > 0 ? { sourceOffsetSec: rawOffset } : {}),
     };
   }
 
@@ -535,13 +545,22 @@ export function normalizeProject(parsed: any): Project {
   const rawTracks: any[] = Array.isArray(parsed.song?.tracks) ? parsed.song.tracks : [];
   const tracks: PlaylistTrack[] = rawTracks
     .filter((t) => t && typeof t === 'object')
-    .map((t, idx) => ({
-      id: Math.round(finiteNum(t.id, idx + 1, 1)),
-      name: typeof t.name === 'string' && t.name.trim() ? t.name : `Track ${idx + 1}`,
-      muted: Boolean(t.muted),
-      solo: Boolean(t.solo),
-      color: Math.round(finiteNum(t.color, idx % 8, 0, 32)),
-    }));
+    .map((t, idx) => {
+      const rawTrackMixer =
+        t.mixerTrack !== undefined && t.mixerTrack !== null && t.mixerTrack !== ''
+          ? Math.round(finiteNum(t.mixerTrack, -1, 0, MIXER_INSERTS))
+          : undefined;
+      return {
+        id: Math.round(finiteNum(t.id, idx + 1, 1)),
+        name: typeof t.name === 'string' && t.name.trim() ? t.name : `Track ${idx + 1}`,
+        muted: Boolean(t.muted),
+        solo: Boolean(t.solo),
+        color: Math.round(finiteNum(t.color, idx % 8, 0, 32)),
+        ...(rawTrackMixer !== undefined && rawTrackMixer >= 0
+          ? { mixerTrack: rawTrackMixer }
+          : {}),
+      };
+    });
 
   if (tracks.length === 0) {
     for (let i = 0; i < 6; i++) {

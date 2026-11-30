@@ -11,6 +11,7 @@ import {
   TICKS_PER_BAR,
   TICKS_PER_BEAT,
   TICKS_PER_STEP,
+  formatTickPosition,
   patternLengthTicks,
 } from '../model/types';
 import {
@@ -47,6 +48,7 @@ import { audioEngine } from '../audio/audioEngine';
 
 const AUTOSAVE_KEY = 'jeang_beat_3_autosave_v1';
 const FAVORITES_KEY = 'jeang_beat_3_favorites_v1';
+const QUICKSTART_DISMISSED_KEY = 'jeang_beat_3_quickstart_dismissed_v1';
 const MAX_HISTORY = 50;
 
 export interface BrowserDragPayload {
@@ -153,9 +155,25 @@ export function useStudioStore() {
   });
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const [importProgress, setImportProgress] = useState<ImportProgress | null>(null);
+  const [quickStartOpen, setQuickStartOpen] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(QUICKSTART_DISMISSED_KEY) !== '1';
+    } catch {
+      return true;
+    }
+  });
 
   const projectRef = useRef(project);
   projectRef.current = project;
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
+  const playModeRef = useRef(playMode);
+  playModeRef.current = playMode;
+  const playheadTickRef = useRef(playheadTick);
+  playheadTickRef.current = playheadTick;
+  const countInBeatRef = useRef(countInBeat);
+  countInBeatRef.current = countInBeat;
+  const pausedByLifecycleRef = useRef(false);
   const countInTimersRef = useRef<number[]>([]);
 
   const clearCountIn = useCallback(() => {
@@ -267,42 +285,103 @@ export function useStudioStore() {
     });
   }, [showToast]);
 
-  const togglePlay = useCallback(() => {
+  const dismissQuickStart = useCallback(() => {
+    setQuickStartOpen(false);
+    try {
+      localStorage.setItem(QUICKSTART_DISMISSED_KEY, '1');
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const pausePlayback = useCallback(() => {
     clearCountIn();
-    setIsPlaying((playing) => {
-      if (playing) {
-        audioEngine.stop();
-        setPlayheadTick(0);
-        setIsRecording(false);
-        return false;
-      } else {
-        audioEngine.syncProject(projectRef.current, false);
-        audioEngine.setPlayMode(playMode);
-        audioEngine.start(playheadTick);
-        return true;
-      }
-    });
-  }, [clearCountIn, playMode, playheadTick]);
+    const pausedTick = audioEngine.pause();
+    playheadTickRef.current = pausedTick;
+    setPlayheadTick(pausedTick);
+    setIsPlaying(false);
+    setIsRecording(false);
+    return pausedTick;
+  }, [clearCountIn]);
+
+  const togglePlay = useCallback(() => {
+    if (isPlayingRef.current) {
+      pausePlayback();
+      return;
+    }
+    clearCountIn();
+    pausedByLifecycleRef.current = false;
+    const resumeTick = Math.max(0, Math.floor(playheadTickRef.current));
+    audioEngine.syncProject(projectRef.current, false);
+    audioEngine.setPlayMode(playModeRef.current);
+    audioEngine.start(resumeTick);
+    setIsPlaying(true);
+  }, [clearCountIn, pausePlayback]);
 
   const stopPlayback = useCallback(() => {
     clearCountIn();
+    pausedByLifecycleRef.current = false;
     audioEngine.stop();
     setIsPlaying(false);
     setIsRecording(false);
+    playheadTickRef.current = 0;
     setPlayheadTick(0);
   }, [clearCountIn]);
 
   const seekTo = useCallback((tick: number) => {
     const safe = Math.max(0, Math.floor(tick));
+    playheadTickRef.current = safe;
     setPlayheadTick(safe);
     audioEngine.seekTick(safe);
   }, []);
 
   const setPlayMode = useCallback((mode: PlayMode) => {
+    playModeRef.current = mode;
     setPlayModeState(mode);
     audioEngine.setPlayMode(mode);
+    playheadTickRef.current = 0;
     setPlayheadTick(0);
   }, []);
+
+  // Safe mobile/Android lifecycle handling: pause at exact playhead on background,
+  // screen lock, or OS audio-focus interruption and restore paused state cleanly on return.
+  useEffect(() => {
+    const pauseForBackground = () => {
+      if (isPlayingRef.current || countInBeatRef.current !== null) {
+        pausePlayback();
+        pausedByLifecycleRef.current = true;
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        pauseForBackground();
+      } else if (document.visibilityState === 'visible') {
+        void audioEngine.resumeContext();
+        if (pausedByLifecycleRef.current) {
+          pausedByLifecycleRef.current = false;
+          showToast(
+            `Paused at ${formatTickPosition(playheadTickRef.current)} — press Play to resume`,
+            'info'
+          );
+        }
+      }
+    };
+
+    const unsubscribeAudioState = audioEngine.onContextStateChange((state) => {
+      if ((state === 'suspended' || (state as string) === 'interrupted') && isPlayingRef.current) {
+        pauseForBackground();
+      }
+    });
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', pauseForBackground);
+    return () => {
+      unsubscribeAudioState();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', pauseForBackground);
+    };
+  }, [pausePlayback, showToast]);
 
   const setActiveView = useCallback(
     (view: StudioView) => {
@@ -995,6 +1074,42 @@ export function useStudioStore() {
     [commitProject]
   );
 
+  const setPlaylistTrackMixerTrack = useCallback(
+    (trackId: number, mixerTrack: number) => {
+      const safe = Math.max(0, Math.min(24, Math.round(mixerTrack)));
+      commitProject((prev) => ({
+        ...prev,
+        song: {
+          ...prev.song,
+          tracks: prev.song.tracks.map((tr) =>
+            tr.id === trackId ? { ...tr, mixerTrack: safe } : tr
+          ),
+        },
+      }));
+    },
+    [commitProject]
+  );
+
+  const setAudioClipMixerTrack = useCallback(
+    (clipId: number, mixerTrack: number | undefined) => {
+      commitProject((prev) => ({
+        ...prev,
+        song: {
+          ...prev.song,
+          clips: prev.song.clips.map((c) => {
+            if (c.id !== clipId || c.type !== 'audio') return c;
+            if (mixerTrack === undefined) {
+              const { mixerTrack: _removed, ...rest } = c;
+              return rest;
+            }
+            return { ...c, mixerTrack: Math.max(0, Math.min(24, Math.round(mixerTrack))) };
+          }),
+        },
+      }));
+    },
+    [commitProject]
+  );
+
   const movePlaylistTrack = useCallback(
     (trackId: number, dir: -1 | 1) => {
       commitProject((prev) => {
@@ -1322,6 +1437,7 @@ export function useStudioStore() {
     setMetronome: setMetronomeState,
     playheadTick,
     togglePlay,
+    pausePlayback,
     stopPlayback,
     seekTo,
     toggleRecord,
@@ -1332,6 +1448,9 @@ export function useStudioStore() {
     setPerformPadsOpen,
     exportModalOpen,
     setExportModalOpen,
+    quickStartOpen,
+    setQuickStartOpen,
+    dismissQuickStart,
     favorites,
     toggleFavorite,
     importProgress,
@@ -1349,6 +1468,8 @@ export function useStudioStore() {
     addPlaylistTrack,
     renamePlaylistTrack,
     recolorPlaylistTrack,
+    setPlaylistTrackMixerTrack,
+    setAudioClipMixerTrack,
     movePlaylistTrack,
     reorderPlaylistTrack,
     deletePlaylistTrack,

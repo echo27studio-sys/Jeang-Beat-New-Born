@@ -1,13 +1,17 @@
 import {
+  AudioClip,
   Channel,
+  Clip,
   EffectSlot,
   EffectType,
   EFFECT_DEFINITIONS,
   Instrument,
+  MIXER_INSERTS,
   Mixer,
   Note,
   Pattern,
   Project,
+  TICKS_PER_BEAT,
   defaultInstrumentPitch,
   patternLengthTicks,
 } from './types';
@@ -432,3 +436,180 @@ export function serializeJbeat(project: Project): string {
 export function parseJbeat(raw: string): Project {
   return parseJbeatString(raw).project;
 }
+
+/**
+ * Resolves the target Mixer insert index for a Playlist AudioClip:
+ * per-clip `mixerTrack` override -> parent PlaylistTrack `mixerTrack` -> Master (0).
+ */
+export function resolveAudioClipMixerTrack(project: Project, clip: AudioClip): number {
+  if (
+    typeof clip.mixerTrack === 'number' &&
+    Number.isFinite(clip.mixerTrack) &&
+    clip.mixerTrack >= 0 &&
+    clip.mixerTrack <= MIXER_INSERTS
+  ) {
+    return Math.round(clip.mixerTrack);
+  }
+  const track = project.song.tracks.find((t) => t.id === clip.trackId);
+  if (
+    track &&
+    typeof track.mixerTrack === 'number' &&
+    Number.isFinite(track.mixerTrack) &&
+    track.mixerTrack >= 0 &&
+    track.mixerTrack <= MIXER_INSERTS
+  ) {
+    return Math.round(track.mixerTrack);
+  }
+  return 0;
+}
+
+export interface AudioClipPlaybackWindow {
+  offsetSec: number;
+  playDurationSec: number;
+  startDelaySec: number;
+}
+
+/**
+ * Shared playback-window calculation for Playlist AudioClips used identically by
+ * live clip triggering, mid-clip seek/resume, and offline WAV loop rendering.
+ */
+export function computeAudioClipWindow(
+  clip: AudioClip,
+  fromTick: number,
+  tempo: number,
+  bufferDurationSec: number
+): AudioClipPlaybackWindow | null {
+  if (!Number.isFinite(bufferDurationSec) || bufferDurationSec <= 0) return null;
+  const safeTempo = Number.isFinite(tempo) && tempo > 0 ? tempo : 140;
+  const secPerTick = 60 / safeTempo / TICKS_PER_BEAT;
+  const clipEnd = clip.startTick + clip.lengthTicks;
+  if (fromTick >= clipEnd) return null;
+
+  const baseOffset =
+    typeof clip.sourceOffsetSec === 'number' && Number.isFinite(clip.sourceOffsetSec)
+      ? Math.max(0, clip.sourceOffsetSec)
+      : 0;
+
+  let offsetSec = baseOffset;
+  let remainingClipSec = clip.lengthTicks * secPerTick;
+  let startDelaySec = 0;
+
+  if (fromTick > clip.startTick) {
+    offsetSec = baseOffset + (fromTick - clip.startTick) * secPerTick;
+    remainingClipSec = (clipEnd - fromTick) * secPerTick;
+  } else {
+    startDelaySec = (clip.startTick - fromTick) * secPerTick;
+  }
+
+  if (offsetSec >= bufferDurationSec) return null;
+  const playDurationSec = Math.min(bufferDurationSec - offsetSec, remainingClipSec);
+  if (playDurationSec <= 0.005) return null;
+
+  return { offsetSec, playDurationSec, startDelaySec };
+}
+
+/**
+ * Splits a Playlist clip at `relTicks` from `clip.startTick`, preserving exact
+ * audio source offsets so the right-hand audio slice starts at the exact cut sample position.
+ */
+export function sliceClipAtTick(
+  clip: Clip,
+  relTicks: number,
+  tempo: number,
+  rightId: number,
+  sampleDurationSec?: number
+): [Clip, Clip] | null {
+  if (!Number.isFinite(relTicks) || relTicks <= 0 || relTicks >= clip.lengthTicks) {
+    return null;
+  }
+
+  if (clip.type === 'audio') {
+    const safeTempo = Number.isFinite(tempo) && tempo > 0 ? tempo : 140;
+    const secPerTick = 60 / safeTempo / TICKS_PER_BEAT;
+    const baseOffset =
+      typeof clip.sourceOffsetSec === 'number' && Number.isFinite(clip.sourceOffsetSec)
+        ? Math.max(0, clip.sourceOffsetSec)
+        : 0;
+    const cutOffsetSec = baseOffset + relTicks * secPerTick;
+    const rightOffsetSec =
+      sampleDurationSec !== undefined && Number.isFinite(sampleDurationSec)
+        ? Math.min(Math.max(0, sampleDurationSec), cutOffsetSec)
+        : cutOffsetSec;
+
+    const left: AudioClip = {
+      ...clip,
+      lengthTicks: relTicks,
+    };
+    const right: AudioClip = {
+      ...clip,
+      id: rightId,
+      startTick: clip.startTick + relTicks,
+      lengthTicks: clip.lengthTicks - relTicks,
+      sourceOffsetSec: Number(rightOffsetSec.toFixed(6)),
+    };
+    return [left, right];
+  }
+
+  if (clip.type === 'automation') {
+    const leftPoints = clip.points.filter((pt) => pt.tick <= relTicks);
+    const rightPoints = clip.points
+      .filter((pt) => pt.tick >= relTicks)
+      .map((pt) => ({ ...pt, tick: pt.tick - relTicks }));
+    const left: Clip = {
+      ...clip,
+      lengthTicks: relTicks,
+      points: leftPoints.length > 0 ? leftPoints : [{ tick: 0, value: clip.points[0]?.value ?? 0.8 }],
+    };
+    const right: Clip = {
+      ...clip,
+      id: rightId,
+      startTick: clip.startTick + relTicks,
+      lengthTicks: clip.lengthTicks - relTicks,
+      points:
+        rightPoints.length > 0
+          ? rightPoints
+          : [{ tick: 0, value: clip.points[clip.points.length - 1]?.value ?? 0.8 }],
+    };
+    return [left, right];
+  }
+
+  const left: Clip = { ...clip, lengthTicks: relTicks };
+  const right: Clip = {
+    ...clip,
+    id: rightId,
+    startTick: clip.startTick + relTicks,
+    lengthTicks: clip.lengthTicks - relTicks,
+  };
+  return [left, right];
+}
+
+/**
+ * Extracts the slice of waveform peak buckets visible for an AudioClip's
+ * current `sourceOffsetSec` and `lengthTicks` so sliced/trimmed clips show accurate audio peaks.
+ */
+export function sliceAudioPeaksForClip(
+  peaks: number[],
+  clip: AudioClip,
+  tempo: number,
+  sampleDurationSec: number
+): number[] {
+  if (!peaks || peaks.length === 0) return [];
+  if (!Number.isFinite(sampleDurationSec) || sampleDurationSec <= 0) return peaks;
+  const safeTempo = Number.isFinite(tempo) && tempo > 0 ? tempo : 140;
+  const secPerTick = 60 / safeTempo / TICKS_PER_BEAT;
+  const baseOffset =
+    typeof clip.sourceOffsetSec === 'number' && Number.isFinite(clip.sourceOffsetSec)
+      ? Math.max(0, clip.sourceOffsetSec)
+      : 0;
+  const clipDurSec = Math.max(0.01, clip.lengthTicks * secPerTick);
+
+  const startFrac = Math.max(0, Math.min(1, baseOffset / sampleDurationSec));
+  const endFrac = Math.max(startFrac, Math.min(1, (baseOffset + clipDurSec) / sampleDurationSec));
+
+  if (startFrac >= 0.999) return [0.04];
+
+  const startIdx = Math.min(peaks.length - 1, Math.floor(startFrac * peaks.length));
+  const endIdx = Math.max(startIdx + 1, Math.min(peaks.length, Math.ceil(endFrac * peaks.length)));
+  return peaks.slice(startIdx, endIdx);
+}
+

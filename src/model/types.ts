@@ -187,6 +187,8 @@ export interface PlaylistTrack {
   muted: boolean;
   solo: boolean;
   color: number;
+  /** Optional default Mixer insert index (0 = Master, 1..24 = Insert) for audio clips on this track. */
+  mixerTrack?: number;
 }
 
 export interface AutoPoint {
@@ -201,6 +203,23 @@ export type AutomationTarget =
   | { type: 'effect_mix'; track: number; slotId: number }
   | { type: 'filter_cutoff'; track: number; slotId: number };
 
+export interface AudioClip {
+  type: 'audio';
+  id: number;
+  trackId: number;
+  startTick: number;
+  lengthTicks: number;
+  sampleId: string;
+  name: string;
+  gain: number;
+  color: number;
+  muted: boolean;
+  /** Optional per-clip Mixer insert override (0 = Master, 1..24 = Insert). Undefined inherits PlaylistTrack.mixerTrack ?? 0. */
+  mixerTrack?: number;
+  /** Optional start offset in seconds within the source sample buffer (defaults to 0). */
+  sourceOffsetSec?: number;
+}
+
 export type Clip =
   | {
       type: 'pattern';
@@ -211,18 +230,7 @@ export type Clip =
       patternId: number;
       muted: boolean;
     }
-  | {
-      type: 'audio';
-      id: number;
-      trackId: number;
-      startTick: number;
-      lengthTicks: number;
-      sampleId: string;
-      name: string;
-      gain: number;
-      color: number;
-      muted: boolean;
-    }
+  | AudioClip
   | {
       type: 'automation';
       id: number;

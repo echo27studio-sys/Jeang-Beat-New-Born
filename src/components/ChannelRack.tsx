@@ -585,6 +585,12 @@ export const ChannelRack: React.FC<ChannelRackProps> = ({ store }) => {
                             defaultValue={0}
                             bipolar
                             accentColor="#3DD6C6"
+                            ariaLabel={`${ch.name} Pan`}
+                            ariaValueText={
+                              Math.abs(ch.pan) < 0.01
+                                ? 'Center'
+                                : `${Math.round(Math.abs(ch.pan) * 100)}% ${ch.pan < 0 ? 'Left' : 'Right'}`
+                            }
                             title={`Pan: ${Math.round(ch.pan * 100)}%`}
                             onChange={(v) => updateChannel(ch.id, { pan: v }, false)}
                           />
@@ -595,6 +601,8 @@ export const ChannelRack: React.FC<ChannelRackProps> = ({ store }) => {
                             max={1}
                             defaultValue={0.8}
                             accentColor={col}
+                            ariaLabel={`${ch.name} Volume`}
+                            ariaValueText={`${Math.round(ch.volume * 100)}%`}
                             title={`Volume: ${Math.round(ch.volume * 100)}%`}
                             onChange={(v) => updateChannel(ch.id, { volume: v }, false)}
                           />

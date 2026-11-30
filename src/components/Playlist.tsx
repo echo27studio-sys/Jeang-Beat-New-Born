@@ -27,15 +27,24 @@ import {
   AutoPoint,
   Clip,
   JB_COLORS,
+  MIXER_INSERTS,
   TICKS_PER_BAR,
   TICKS_PER_BEAT,
   channelColor,
   patternLengthTicks,
   songLengthTicks,
 } from '../model/types';
-import { floorTick, makeClipUnique, quantizeTick } from '../model/operations';
+import {
+  floorTick,
+  makeClipUnique,
+  quantizeTick,
+  resolveAudioClipMixerTrack,
+  sliceAudioPeaksForClip,
+  sliceClipAtTick,
+} from '../model/operations';
 import { extractDroppedAudioItems } from '../model/audioDropUtils';
 import { BrowserDragPayload, StudioStore } from '../store/useStudioStore';
+import { useModalFocus } from './ui/useModalFocus';
 
 interface PlaylistProps {
   store: StudioStore;
@@ -73,6 +82,8 @@ export const Playlist: React.FC<PlaylistProps> = ({ store }) => {
     addPlaylistTrack,
     renamePlaylistTrack,
     recolorPlaylistTrack,
+    setPlaylistTrackMixerTrack,
+    setAudioClipMixerTrack,
     movePlaylistTrack,
     reorderPlaylistTrack,
     deletePlaylistTrack,
@@ -103,6 +114,7 @@ export const Playlist: React.FC<PlaylistProps> = ({ store }) => {
   const [patNameDraft, setPatNameDraft] = useState('');
 
   const timelineScrollRef = useRef<HTMLDivElement | null>(null);
+  const trackModalRef = useRef<HTMLDivElement | null>(null);
   const externalDragCounterRef = useRef(0);
 
   const clipDragRef = useRef<{
@@ -284,15 +296,12 @@ export const Playlist: React.FC<PlaylistProps> = ({ store }) => {
             ...prev.song,
             clips: prev.song.clips.flatMap((c) => {
               if (c.id !== clip.id) return [c];
-              return [
-                { ...c, lengthTicks: relTicks },
-                {
-                  ...c,
-                  id: rightId,
-                  startTick: c.startTick + relTicks,
-                  lengthTicks: c.lengthTicks - relTicks,
-                },
-              ];
+              const sampleDur =
+                c.type === 'audio'
+                  ? prev.samples.find((s) => s.id === c.sampleId)?.durationSec
+                  : undefined;
+              const sliced = sliceClipAtTick(c, relTicks, prev.tempo, rightId, sampleDur);
+              return sliced ?? [c];
             }),
           },
         }));
@@ -508,6 +517,18 @@ export const Playlist: React.FC<PlaylistProps> = ({ store }) => {
     openTrackMenuId !== null
       ? project.song.tracks.find((t) => t.id === openTrackMenuId) ?? null
       : null;
+
+  useModalFocus(Boolean(activeMenuTrack), trackModalRef, () => setOpenTrackMenuId(null));
+
+  const formatMixerInsertShort = (idx: number) =>
+    idx === 0 ? 'Mst' : `I${String(idx).padStart(2, '0')}`;
+
+  const getMixerTrackLabel = (idx: number) => {
+    if (idx === 0) return 'Master';
+    const mt = project.mixer.tracks.find((t) => t.index === idx);
+    const suffix = mt && mt.name !== `Insert ${idx}` ? ` · ${mt.name}` : '';
+    return `Ins ${String(idx).padStart(2, '0')}${suffix}`;
+  };
 
   const pickerContent = (
     <div className="flex flex-col h-full bg-[#14171D]">
@@ -844,6 +865,35 @@ export const Playlist: React.FC<PlaylistProps> = ({ store }) => {
                 <span>Unique</span>
               </button>
             )}
+
+            {selectedClip && selectedClip.type === 'audio' && (
+              <div className="flex items-center gap-1 bg-[#14171D] border border-[#2E3342] rounded px-1.5 h-8 md:h-7 shrink-0">
+                <span className="text-[10px] font-mono text-[#9AA1B2] uppercase">Mix</span>
+                <select
+                  aria-label="Selected audio clip mixer insert"
+                  value={selectedClip.mixerTrack === undefined ? 'track' : String(selectedClip.mixerTrack)}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setAudioClipMixerTrack(
+                      selectedClip.id,
+                      val === 'track' ? undefined : Number(val)
+                    );
+                  }}
+                  className="bg-transparent text-xs font-mono font-semibold text-[#F2B33D] focus:outline-none max-w-[136px]"
+                >
+                  <option value="track" className="bg-[#181B22] text-[#E8EAF0]">
+                    Track ({formatMixerInsertShort(
+                      project.song.tracks.find((t) => t.id === selectedClip.trackId)?.mixerTrack ?? 0
+                    )})
+                  </option>
+                  {Array.from({ length: MIXER_INSERTS + 1 }, (_, idx) => (
+                    <option key={idx} value={String(idx)} className="bg-[#181B22] text-[#E8EAF0]">
+                      {getMixerTrackLabel(idx)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
           </div>
 
           {/* Right Zoom Controls: Track Height (S/M/L) + Deep Horizontal Zoom (28–480 px/bar) */}
@@ -1062,6 +1112,14 @@ export const Playlist: React.FC<PlaylistProps> = ({ store }) => {
                           {track.name}
                         </span>
                       )}
+                      {typeof track.mixerTrack === 'number' && track.mixerTrack > 0 && !isEditingThisTrack && (
+                        <span
+                          title={`Default Audio Route: ${getMixerTrackLabel(track.mixerTrack)}`}
+                          className="hidden sm:inline-flex px-1 py-0.5 rounded-xs bg-[#0F1115] border border-[#2E3342] font-mono text-[9px] text-[#F2B33D] shrink-0"
+                        >
+                          {formatMixerInsertShort(track.mixerTrack)}
+                        </span>
+                      )}
                     </div>
 
                     <div className="flex items-center gap-0.5 shrink-0">
@@ -1241,13 +1299,23 @@ export const Playlist: React.FC<PlaylistProps> = ({ store }) => {
                         >
                           <div
                             style={{ backgroundColor: colorHex }}
-                            className="h-4 px-1.5 flex items-center justify-between text-[10px] font-semibold text-[#14110A] shrink-0"
+                            className="h-4 px-1.5 flex items-center justify-between gap-1 text-[10px] font-semibold text-[#14110A] shrink-0"
                           >
                             <span className="truncate flex items-center gap-1">
                               {clip.type === 'automation' && <Sliders className="w-2.5 h-2.5" />}
                               {title}
                             </span>
-                            {clip.muted && <span className="font-mono text-[9px]">MUTE</span>}
+                            <span className="flex items-center gap-1 shrink-0 font-mono text-[9px]">
+                              {clip.type === 'audio' && (() => {
+                                const resolvedIns = resolveAudioClipMixerTrack(project, clip);
+                                return resolvedIns > 0 ? (
+                                  <span className="px-1 rounded-xs bg-black/25 text-[#14110A] font-bold">
+                                    {formatMixerInsertShort(resolvedIns)}
+                                  </span>
+                                ) : null;
+                              })()}
+                              {clip.muted && <span>MUTE</span>}
+                            </span>
                           </div>
 
                           <div
@@ -1295,7 +1363,12 @@ export const Playlist: React.FC<PlaylistProps> = ({ store }) => {
 
                             {clip.type === 'audio' && sample && (
                               <div className="absolute inset-0 flex items-center gap-[1px] px-1">
-                                {sample.peaks.map((pk, idx) => (
+                                {sliceAudioPeaksForClip(
+                                  sample.peaks,
+                                  clip,
+                                  project.tempo,
+                                  sample.durationSec
+                                ).map((pk, idx) => (
                                   <div
                                     key={idx}
                                     style={{
@@ -1397,9 +1470,11 @@ export const Playlist: React.FC<PlaylistProps> = ({ store }) => {
                       );
                     })}
 
-                    {isPlaying && playMode === 'SONG' && (
+                    {(isPlaying || playheadTick > 0) && playMode === 'SONG' && (
                       <div
-                        className="absolute top-0 bottom-0 w-0.5 bg-white pointer-events-none z-20"
+                        className={`absolute top-0 bottom-0 w-0.5 pointer-events-none z-20 ${
+                          isPlaying ? 'bg-white' : 'bg-[#F2B33D]/80'
+                        }`}
                         style={{ left: playheadTick * pxPerTick }}
                       />
                     )}
@@ -1430,15 +1505,20 @@ export const Playlist: React.FC<PlaylistProps> = ({ store }) => {
         </div>
       </div>
 
-      {/* Playlist Track Options Sheet (Rename, Color, Move Up/Down, Solo, Delete) */}
+      {/* Playlist Track Options Sheet (Rename, Mixer Route, Color, Move Up/Down, Solo, Delete) */}
       {activeMenuTrack && (
         <div
           className="fixed inset-0 z-50 bg-black/65 backdrop-blur-[1px] flex items-end sm:items-center justify-center p-0 sm:p-4"
           onClick={() => setOpenTrackMenuId(null)}
         >
           <div
+            ref={trackModalRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="playlist-track-options-title"
+            tabIndex={-1}
             onClick={(e) => e.stopPropagation()}
-            className="w-full sm:max-w-xs bg-[#181B22] border-t sm:border border-[#2E3342] rounded-t-2xl sm:rounded-xl shadow-2xl overflow-hidden pb-safe"
+            className="w-full sm:max-w-xs bg-[#181B22] border-t sm:border border-[#2E3342] rounded-t-2xl sm:rounded-xl shadow-2xl overflow-hidden pb-safe focus:outline-none"
           >
             <div className="px-4 py-3 bg-[#14171D] border-b border-[#2E3342] flex items-center justify-between">
               <div className="flex items-center gap-2 min-w-0">
@@ -1446,13 +1526,17 @@ export const Playlist: React.FC<PlaylistProps> = ({ store }) => {
                   className="w-2.5 h-5 rounded-xs shrink-0"
                   style={{ backgroundColor: channelColor(activeMenuTrack.color) }}
                 />
-                <span className="text-xs font-semibold text-[#E8EAF0] truncate">
+                <h2
+                  id="playlist-track-options-title"
+                  className="text-xs font-semibold text-[#E8EAF0] truncate"
+                >
                   Track Options
-                </span>
+                </h2>
               </div>
               <button
                 onClick={() => setOpenTrackMenuId(null)}
-                className="w-7 h-7 rounded flex items-center justify-center text-[#9AA1B2] hover:text-[#E8EAF0]"
+                aria-label="Close Track Options"
+                className="w-7 h-7 rounded flex items-center justify-center text-[#9AA1B2] hover:text-[#E8EAF0] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F2B33D]"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1461,13 +1545,40 @@ export const Playlist: React.FC<PlaylistProps> = ({ store }) => {
             <div className="p-3.5 space-y-3">
               {/* Inline Track Name */}
               <div className="space-y-1">
-                <label className="text-[11px] text-[#9AA1B2]">Track Name</label>
+                <label htmlFor="playlist-track-name-input" className="text-[11px] text-[#9AA1B2]">
+                  Track Name
+                </label>
                 <input
+                  id="playlist-track-name-input"
                   type="text"
                   value={activeMenuTrack.name}
                   onChange={(e) => renamePlaylistTrack(activeMenuTrack.id, e.target.value)}
                   className="w-full h-9 px-2.5 bg-[#0F1115] border border-[#2E3342] focus:border-[#F2B33D] rounded text-xs font-medium text-[#E8EAF0] focus:outline-none"
                 />
+              </div>
+
+              {/* Default Audio Mixer Insert Route */}
+              <div className="space-y-1">
+                <label htmlFor="playlist-track-mixer-select" className="text-[11px] text-[#9AA1B2]">
+                  Default Audio Mixer Insert
+                </label>
+                <select
+                  id="playlist-track-mixer-select"
+                  value={activeMenuTrack.mixerTrack ?? 0}
+                  onChange={(e) =>
+                    setPlaylistTrackMixerTrack(activeMenuTrack.id, Number(e.target.value))
+                  }
+                  className="w-full h-9 px-2.5 bg-[#0F1115] border border-[#2E3342] focus:border-[#F2B33D] rounded font-mono text-xs font-semibold text-[#F2B33D] focus:outline-none"
+                >
+                  {Array.from({ length: MIXER_INSERTS + 1 }, (_, idx) => (
+                    <option key={idx} value={idx}>
+                      {getMixerTrackLabel(idx)}
+                    </option>
+                  ))}
+                </select>
+                <p className="text-[10px] text-[#9AA1B2]">
+                  Audio clips on this track route here unless overridden per clip.
+                </p>
               </div>
 
               {/* Color Swatches */}
@@ -1479,7 +1590,7 @@ export const Playlist: React.FC<PlaylistProps> = ({ store }) => {
                       key={cHex}
                       onClick={() => recolorPlaylistTrack(activeMenuTrack.id, cIdx)}
                       aria-label={`Track color ${cIdx + 1}`}
-                      className={`h-6 flex-1 rounded-xs transition-transform ${
+                      className={`h-6 flex-1 rounded-xs transition-transform focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white ${
                         activeMenuTrack.color === cIdx ? 'ring-2 ring-white scale-105' : 'opacity-80'
                       }`}
                       style={{ backgroundColor: cHex }}
