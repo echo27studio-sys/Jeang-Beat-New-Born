@@ -39,6 +39,8 @@ import {
 } from '../model/types';
 import { StudioStore } from '../store/useStudioStore';
 import { getActivePattern, splitPatternByChannel } from '../model/operations';
+import { useMidiInput } from '../hooks/useMidiInput';
+import { StereoMeter } from './ui/Meter';
 
 interface TransportBarProps {
   store: StudioStore;
@@ -79,6 +81,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({ store }) => {
     setExportModalOpen,
     quickStartOpen,
     setQuickStartOpen,
+    selectedChannelId,
     loadPreset,
     exportJbeatFile,
     importJbeatFile,
@@ -97,6 +100,38 @@ export const TransportBar: React.FC<TransportBarProps> = ({ store }) => {
   const [isEditingPopoverTempo, setIsEditingPopoverTempo] = useState(false);
   const [renamingPatId, setRenamingPatId] = useState<number | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
+
+  const selectedMidiChannel = project.channels.find((channel) => channel.id === selectedChannelId);
+  const { state: midiState, connect: connectMidi, disconnect: disconnectMidi } =
+    useMidiInput(selectedMidiChannel);
+  const masterLimiterEnabled = Boolean(
+    project.mixer.tracks
+      .find((track) => track.index === 0)
+      ?.effects.some((effect) => effect.type === 'LIMITER' && effect.enabled)
+  );
+  const midiStatusLabel =
+    midiState.status === 'requesting'
+      ? 'Requesting access…'
+      : midiState.status === 'connected'
+        ? `Connected · ${midiState.inputNames.join(', ')}`
+        : midiState.status === 'no-inputs'
+          ? 'Access granted · no MIDI input detected'
+          : midiState.status === 'unsupported'
+            ? 'Web MIDI unavailable in this browser/WebView'
+            : midiState.status === 'denied'
+              ? 'MIDI permission denied'
+              : midiState.status === 'error'
+                ? 'Could not access MIDI input'
+                : 'Disconnected';
+  const midiToggleDisabled =
+    midiState.status === 'unsupported' || midiState.status === 'requesting';
+  const toggleMidiConnection = () => {
+    if (midiState.status === 'connected' || midiState.status === 'no-inputs') {
+      disconnectMidi();
+    } else {
+      void connectMidi();
+    }
+  };
 
   const jbeatInputRef = useRef<HTMLInputElement | null>(null);
   const bpmDragRef = useRef<{ startY: number; startBpm: number; moved: boolean } | null>(null);
@@ -783,6 +818,36 @@ export const TransportBar: React.FC<TransportBarProps> = ({ store }) => {
             <span className="hidden xl:inline">Pads</span>
           </button>
 
+          <div className="hidden 2xl:flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={toggleMidiConnection}
+              disabled={midiToggleDisabled}
+              aria-label={`MIDI input: ${midiStatusLabel}`}
+              aria-pressed={midiState.status === 'connected'}
+              title={midiStatusLabel}
+              className={`h-8 px-2 rounded-md border text-[10px] font-semibold disabled:opacity-40 ${
+                midiState.status === 'connected'
+                  ? 'bg-[#3DD6C6]/15 border-[#3DD6C6]/60 text-[#3DD6C6]'
+                  : 'bg-[#181B22] border-[#2E3342] text-[#9AA1B2] hover:text-[#E8EAF0]'
+              }`}
+            >
+              MIDI
+            </button>
+            <div
+              className="flex items-center gap-1.5 px-1.5 py-1 rounded bg-[#181B22] border border-[#2E3342]"
+              title={`Master bus stereo level · limiter insert ${masterLimiterEnabled ? 'enabled' : 'disabled'}`}
+            >
+              <span className="text-[9px] font-semibold text-[#9AA1B2]">MST</span>
+              <StereoMeter
+                trackIndex={0}
+                height={22}
+                width={28}
+                ariaLabel="Master bus stereo level meter"
+              />
+            </div>
+          </div>
+
           {/* Desktop File Menu (lg+ inline; < lg inside Studio Sheet) */}
           <div className="relative hidden lg:block">
             <button
@@ -889,15 +954,15 @@ export const TransportBar: React.FC<TransportBarProps> = ({ store }) => {
             <HelpCircle className="w-4 h-4" />
           </button>
 
-          {/* Mobile & Compact Tablet Overflow Studio Menu Trigger (< xl) */}
+          {/* Mobile, tablet, and compact desktop overflow menu (< 2xl) */}
           <button
             onClick={() => setMobileMenuOpen(true)}
             aria-label="Open Studio Menu"
             title="Studio Menu (Pattern, Pads, Metronome, File, Export)"
-            className="relative xl:hidden h-9 w-9 md:h-8 md:w-8 rounded-md bg-[#181B22] hover:bg-[#222632] border border-[#2E3342] text-[#E8EAF0] flex items-center justify-center shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F2B33D]"
+            className="relative 2xl:hidden h-9 w-9 md:h-8 md:w-8 rounded-md bg-[#181B22] hover:bg-[#222632] border border-[#2E3342] text-[#E8EAF0] flex items-center justify-center shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F2B33D]"
           >
             <MoreHorizontal className="w-4 h-4 text-[#F2B33D]" />
-            {(metronome || performPadsOpen) && (
+            {(metronome || performPadsOpen || midiState.status === 'connected') && (
               <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-[#3DD6C6]" />
             )}
           </button>
@@ -1016,6 +1081,60 @@ export const TransportBar: React.FC<TransportBarProps> = ({ store }) => {
                   <span>{quickStartOpen ? 'Hide Quick-Start Bar' : 'Show Quick-Start Guide'}</span>
                 </button>
               </div>
+
+              {/* Persistent MIDI input and Master bus status */}
+              <section className="p-3 rounded-lg bg-[#0F1115] border border-[#262A36] space-y-3">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <h3 className="text-xs font-semibold text-[#E8EAF0]">MIDI Input</h3>
+                    <p role="status" aria-live="polite" className="mt-1 text-[10px] leading-relaxed text-[#9AA1B2] break-words">
+                      {midiStatusLabel}
+                    </p>
+                    {midiState.inputNames.length > 0 && (
+                      <p className="mt-1 text-[10px] text-[#737B8D]">
+                        Notes route to {selectedMidiChannel?.name ?? 'no selected channel'}.
+                      </p>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={toggleMidiConnection}
+                    disabled={midiToggleDisabled}
+                    aria-pressed={midiState.status === 'connected'}
+                    className={`h-10 min-w-24 px-3 rounded-md border text-xs font-semibold disabled:opacity-40 shrink-0 ${
+                      midiState.status === 'connected'
+                        ? 'bg-[#3DD6C6]/15 border-[#3DD6C6]/60 text-[#3DD6C6]'
+                        : 'bg-[#181B22] border-[#2E3342] text-[#E8EAF0]'
+                    }`}
+                  >
+                    {midiState.status === 'requesting'
+                      ? 'Requesting…'
+                      : midiState.status === 'connected' || midiState.status === 'no-inputs'
+                        ? 'Disconnect'
+                        : 'Connect MIDI'}
+                  </button>
+                </div>
+                <p className="text-[10px] leading-relaxed text-[#737B8D]">
+                  Hold notes on synth and 808 channels; drum and sampler channels play one-shot hits.
+                </p>
+                <div className="flex items-center justify-between gap-2 border-t border-[#262A36] pt-2">
+                  <div>
+                    <div className="text-[11px] font-medium text-[#E8EAF0]">Master bus</div>
+                    <div
+                      className="text-[9px] text-[#9AA1B2]"
+                      title="Existing Master LIMITER insert; compressor-style dynamics, not a guaranteed true-peak ceiling"
+                    >
+                      Limiter FX {masterLimiterEnabled ? 'on' : 'off'}
+                    </div>
+                  </div>
+                  <StereoMeter
+                    trackIndex={0}
+                    height={30}
+                    width={36}
+                    ariaLabel="Master bus stereo level meter, post-fader"
+                  />
+                </div>
+              </section>
 
               {/* Pattern Switcher */}
               <div className="space-y-2">

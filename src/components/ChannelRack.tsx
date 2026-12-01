@@ -385,12 +385,13 @@ export const ChannelRack: React.FC<ChannelRackProps> = ({ store }) => {
             <input
               type="range"
               min={0}
-              max={0.6}
-              step={0.02}
+              max={0.75}
+              step={0.01}
               value={project.swing}
               onChange={(e) =>
                 commitProject((p) => ({ ...p, swing: Number(e.target.value) }), false)
               }
+              aria-label="Project swing"
               className="w-16 md:w-20 jb-slider"
             />
             <span className="font-mono tabular-nums text-[11px] text-[#E8EAF0] w-7">
@@ -850,6 +851,8 @@ export const ChannelRack: React.FC<ChannelRackProps> = ({ store }) => {
                               return (
                                 <button
                                   key={stepIdx}
+                                  aria-pressed={on}
+                                  aria-label={`${ch.name}, step ${stepIdx + 1}${on ? `, velocity ${note?.velocity ?? 100}` : ', off'}`}
                                   onPointerDown={(e) => {
                                     // Mouse supports instant press + drag-paint; touch uses onClick so horizontal scrolling never misfires steps!
                                     if (e.pointerType !== 'mouse') return;
@@ -914,6 +917,17 @@ export const ChannelRack: React.FC<ChannelRackProps> = ({ store }) => {
                                 >
                                   {isHead && (
                                     <span className="absolute inset-x-1 bottom-0.5 h-0.5 rounded-full bg-white" />
+                                  )}
+                                  {on && (
+                                    <span
+                                      aria-hidden="true"
+                                      className="absolute top-1 right-0.5 bottom-1 w-[2px] overflow-hidden rounded-full bg-black/25 pointer-events-none"
+                                    >
+                                      <span
+                                        className="absolute bottom-0 left-0 right-0 rounded-full bg-white/90"
+                                        style={{ height: `${Math.max(8, ((note?.velocity ?? 100) / 127) * 100)}%` }}
+                                      />
+                                    </span>
                                   )}
                                 </button>
                               );

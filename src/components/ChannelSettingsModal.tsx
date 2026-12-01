@@ -213,6 +213,40 @@ export const ChannelSettingsModal: React.FC<ChannelSettingsModalProps> = ({ stor
             </div>
           </div>
 
+          {/* Channel swing override; undefined inherits the project groove. */}
+          <div className="p-3 rounded-lg bg-[#14171D] border border-[#262A36] space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-semibold text-[#E8EAF0]">Groove</h3>
+                <p className="text-[10px] text-[#9AA1B2]">
+                  {channel.swing === undefined
+                    ? `Using project swing · ${Math.round(project.swing * 100)}%`
+                    : 'Channel override'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => updateChannel({ swing: undefined }, true)}
+                disabled={channel.swing === undefined}
+                className="h-8 px-2 rounded bg-[#222632] border border-[#2E3342] text-[10px] font-medium text-[#E8EAF0] disabled:opacity-40"
+              >
+                Use project
+              </button>
+            </div>
+            <SliderRow
+              label="Channel swing"
+              value={channel.swing ?? project.swing}
+              min={0}
+              max={0.75}
+              step={0.01}
+              display={`${Math.round((channel.swing ?? project.swing) * 100)}%`}
+              onChange={(v) => updateChannel({ swing: v }, false)}
+            />
+            <p className="text-[10px] leading-relaxed text-[#737B8D]">
+              Applies to off-beat steps on this pattern’s subdivision grid.
+            </p>
+          </div>
+
           {/* Instrument Engine Controls */}
           <div className="space-y-3">
             {(() => {
@@ -530,6 +564,7 @@ const SliderRow: React.FC<{
       max={max}
       step={step}
       value={value}
+      aria-label={label}
       onChange={(e) => onChange(Number(e.target.value))}
       className="w-full jb-slider"
     />
