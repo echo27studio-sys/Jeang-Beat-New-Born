@@ -1,7 +1,7 @@
 import { Capacitor } from '@capacitor/core';
 import { Directory, Filesystem } from '@capacitor/filesystem';
 import { Share } from '@capacitor/share';
-import { arrayBufferToBase64 } from './sampleDb';
+import { blobToBase64Chunks } from './sampleDb';
 
 export interface SaveFileResult {
   mode: 'native' | 'web';
@@ -16,14 +16,23 @@ export interface SaveFileResult {
  */
 export async function saveOrShareFile(blob: Blob, fileName: string): Promise<SaveFileResult> {
   if (Capacitor.isNativePlatform()) {
-    const buffer = await blob.arrayBuffer();
-    const base64 = arrayBufferToBase64(buffer);
-
-    await Filesystem.writeFile({
-      path: fileName,
-      data: base64,
-      directory: Directory.Cache,
-    });
+    let isFirstChunk = true;
+    for await (const data of blobToBase64Chunks(blob)) {
+      if (isFirstChunk) {
+        await Filesystem.writeFile({
+          path: fileName,
+          data,
+          directory: Directory.Cache,
+        });
+        isFirstChunk = false;
+      } else {
+        await Filesystem.appendFile({
+          path: fileName,
+          data,
+          directory: Directory.Cache,
+        });
+      }
+    }
 
     const { uri } = await Filesystem.getUri({
       path: fileName,

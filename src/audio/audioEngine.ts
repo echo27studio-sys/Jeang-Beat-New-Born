@@ -20,7 +20,7 @@ import {
   computePatternSwingOffsetTicks,
   resolveAudioClipMixerTrack,
 } from '../model/operations';
-import { ActiveVoiceHandle, triggerInstrumentVoice } from './drumSynth';
+import { ActiveVoiceHandle, getNoiseBuffer, midiToFreq, triggerInstrumentVoice } from './drumSynth';
 import { MixerGraphHandle, buildMixerGraph, mixerTopologySignature } from './mixerGraph';
 import { encodeAudioBufferToWav } from '../model/sampleDb';
 
@@ -67,6 +67,7 @@ export class JeangBeatAudioEngine {
   private isPlaying = false;
   private playMode: PlayMode = 'PAT';
   private metronomeEnabled = false;
+  private metronomeVolume = 0.65;
   private currentTick = 0;
   private nextTickTime = 0;
   private timerId: ReturnType<typeof globalThis.setInterval> | null = null;
@@ -394,6 +395,10 @@ export class JeangBeatAudioEngine {
     this.metronomeEnabled = enabled;
   }
 
+  public setMetronomeVolume(volume: number): void {
+    this.metronomeVolume = Number.isFinite(volume) ? Math.max(0, Math.min(1, volume)) : 0.65;
+  }
+
   public start(startTick?: number): void {
     const ctx = this.ensureContext();
     if (!this.project) return;
@@ -522,13 +527,28 @@ export class JeangBeatAudioEngine {
     channel: Channel,
     pitch = ROOT_PITCH,
     velocity = 105,
-    durationSec = 0.35
+    durationSec = 0.35,
+    options: { autoGlide?: boolean } = {}
   ): ActiveVoiceHandle | null {
     const ctx = this.ensureContext();
     if (!this.project) return null;
     if (!this.mixerGraph) this.rebuildMixer(this.project);
 
     try {
+      if (options.autoGlide && channel.instrument.type === 'bass808') {
+        const sustainingVoice = this.channelVoices.get(channel.id);
+        if (sustainingVoice?.glideTo && sustainingVoice.endTime > ctx.currentTime) {
+          sustainingVoice.glideTo(
+            midiToFreq(pitch + channel.instrument.tune),
+            ctx.currentTime,
+            Math.max(0.015, channel.instrument.glide)
+          );
+          this.channelActivity.set(channel.id, performance.now());
+          this.mixerGraph?.triggerSidechainDuck(channel.mixerTrack, ctx.currentTime, velocity / 127);
+          return sustainingVoice;
+        }
+      }
+
       const dest = this.getChannelDestination(ctx, channel, ctx.currentTime);
       const safeChVol = Number.isFinite(channel.volume) ? channel.volume : 0.8;
       const safeChPan = Number.isFinite(channel.pan) ? channel.pan : 0;
@@ -958,16 +978,34 @@ export class JeangBeatAudioEngine {
   }
 
   private playMetronomeClick(ctx: BaseAudioContext, time: number, accent: boolean): void {
+    if (this.metronomeVolume <= 0) return;
+
+    const volume = this.metronomeVolume;
+    const noise = ctx.createBufferSource();
+    noise.buffer = getNoiseBuffer(ctx);
+    const highpass = ctx.createBiquadFilter();
+    highpass.type = 'highpass';
+    highpass.frequency.setValueAtTime(1400, time);
+    highpass.Q.setValueAtTime(0.75, time);
+    const noiseGain = ctx.createGain();
+    noiseGain.gain.setValueAtTime((accent ? 0.3 : 0.18) * volume, time);
+    noiseGain.gain.exponentialRampToValueAtTime(0.0005, time + 0.03);
+    noise.connect(highpass);
+    highpass.connect(noiseGain);
+    noiseGain.connect(ctx.destination);
+    noise.start(time, 0, 0.03);
+    noise.stop(time + 0.035);
+
     const osc = ctx.createOscillator();
-    const g = ctx.createGain();
-    osc.type = 'triangle';
-    osc.frequency.setValueAtTime(accent ? 1320 : 880, time);
-    g.gain.setValueAtTime(accent ? 0.25 : 0.15, time);
-    g.gain.exponentialRampToValueAtTime(0.0005, time + 0.032);
-    osc.connect(g);
-    g.connect(ctx.destination);
+    const toneGain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(200, time);
+    toneGain.gain.setValueAtTime((accent ? 0.35 : 0.2) * volume, time);
+    toneGain.gain.exponentialRampToValueAtTime(0.0005, time + 0.04);
+    osc.connect(toneGain);
+    toneGain.connect(ctx.destination);
     osc.start(time);
-    osc.stop(time + 0.04);
+    osc.stop(time + 0.045);
   }
 
   private resolveRenderRange(

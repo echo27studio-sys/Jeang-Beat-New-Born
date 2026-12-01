@@ -233,6 +233,28 @@ export function arrayBufferToBase64(buffer: ArrayBuffer): string {
   return btoa(chunks.join(''));
 }
 
+export const BASE64_BLOB_CHUNK_BYTES = 768 * 1024;
+
+/** Encode a Blob in bounded Base64 chunks; non-final chunks omit padding so they can be concatenated. */
+export async function* blobToBase64Chunks(
+  blob: Blob,
+  chunkBytes = BASE64_BLOB_CHUNK_BYTES
+): AsyncGenerator<string> {
+  if (!Number.isSafeInteger(chunkBytes) || chunkBytes < 3 || chunkBytes % 3 !== 0) {
+    throw new RangeError('Base64 chunk size must be a positive multiple of 3');
+  }
+  if (blob.size === 0) {
+    yield '';
+    return;
+  }
+
+  for (let offset = 0; offset < blob.size; offset += chunkBytes) {
+    const end = Math.min(blob.size, offset + chunkBytes);
+    const encoded = arrayBufferToBase64(await blob.slice(offset, end).arrayBuffer());
+    yield end < blob.size ? encoded.replace(/=+$/, '') : encoded;
+  }
+}
+
 /**
  * Base64 -> ArrayBuffer decoder for hydrating embedded .jbeat audio samples.
  */
