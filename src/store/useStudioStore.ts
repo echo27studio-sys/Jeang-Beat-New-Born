@@ -994,6 +994,10 @@ export function useStudioStore() {
         ...prev,
         patterns: prev.patterns.filter((p) => p.id !== patternId),
         currentPatternId: prev.currentPatternId === patternId ? fallbackId : prev.currentPatternId,
+        variationPair: {
+          a: prev.variationPair?.a === patternId ? null : (prev.variationPair?.a ?? null),
+          b: prev.variationPair?.b === patternId ? null : (prev.variationPair?.b ?? null),
+        },
         song: {
           ...prev.song,
           clips: prev.song.clips.filter(

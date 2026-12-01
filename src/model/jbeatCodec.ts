@@ -23,6 +23,7 @@ import {
   ScaleSetting,
   ScaleType,
   Send,
+  PatternVariationPair,
   TICKS_PER_BAR,
   TICKS_PER_STEP,
   Waveform,
@@ -354,6 +355,12 @@ function normalizeClip(raw: any, fallbackId: number, fallbackPatternId: number):
       sampleId,
       name: String(raw.name ?? (normalizeSampleLookupKey(sampleId) || 'Audio Clip')),
       gain: finiteNum(raw.gain, 0.9, 0, 2),
+      ...(finiteNum(raw.fadeInSec, 0, 0, 3600) > 0
+        ? { fadeInSec: finiteNum(raw.fadeInSec, 0, 0, 3600) }
+        : {}),
+      ...(finiteNum(raw.fadeOutSec, 0, 0, 3600) > 0
+        ? { fadeOutSec: finiteNum(raw.fadeOutSec, 0, 0, 3600) }
+        : {}),
       color: Math.round(finiteNum(raw.color, 3, 0, 32)),
       muted,
       ...(rawMixerTrack !== undefined && rawMixerTrack >= 0 ? { mixerTrack: rawMixerTrack } : {}),
@@ -537,6 +544,18 @@ export function normalizeProject(parsed: any): Project {
   const currentPatternId = patterns.some((p) => p.id === rawCurrentPatId)
     ? rawCurrentPatId
     : patterns[0].id;
+  const rawVariationPair = parsed.variationPair && typeof parsed.variationPair === 'object'
+    ? parsed.variationPair
+    : {};
+  const normalizeVariationSlot = (value: unknown): number | null => {
+    if (value === null || value === undefined || value === '') return null;
+    const id = Math.round(finiteNum(value, -1, 1));
+    return patterns.some((p) => p.id === id) ? id : null;
+  };
+  const variationPair: PatternVariationPair = {
+    a: normalizeVariationSlot(rawVariationPair.a),
+    b: normalizeVariationSlot(rawVariationPair.b),
+  };
 
   // 3. Normalize Mixer
   const mixer = normalizeMixer(parsed.mixer);
@@ -662,6 +681,7 @@ export function normalizeProject(parsed: any): Project {
     channels,
     patterns,
     currentPatternId,
+    variationPair,
     mixer,
     song: {
       tracks,

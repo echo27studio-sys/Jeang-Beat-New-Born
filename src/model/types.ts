@@ -177,6 +177,11 @@ export interface Pattern {
   notes: Record<number, Note[]>; // keyed by channelId
 }
 
+export interface PatternVariationPair {
+  a: number | null;
+  b: number | null;
+}
+
 export function patternLengthTicks(pattern: Pattern): number {
   return Math.max(TICKS_PER_BAR, pattern.lengthSteps * pattern.stepTicks);
 }
@@ -212,6 +217,9 @@ export interface AudioClip {
   sampleId: string;
   name: string;
   gain: number;
+  /** Optional non-destructive fade durations, in seconds. */
+  fadeInSec?: number;
+  fadeOutSec?: number;
   color: number;
   muted: boolean;
   /** Optional per-clip Mixer insert override (0 = Master, 1..24 = Insert). Undefined inherits PlaylistTrack.mixerTrack ?? 0. */
@@ -441,6 +449,8 @@ export interface Project {
   channels: Channel[];
   patterns: Pattern[];
   currentPatternId: number;
+  /** Optional quick-switch slots for an A/B groove comparison. */
+  variationPair?: PatternVariationPair;
   mixer: Mixer;
   song: Song;
   samples: SampleAsset[];

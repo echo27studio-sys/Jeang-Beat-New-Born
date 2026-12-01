@@ -15,9 +15,11 @@ import { createDefaultMixer, createEmptyProject } from '../src/model/defaults';
 import {
   computeAudioClipWindow,
   createEffectSlot,
+  computeAudioClipEnvelopePoints,
   resolveAudioClipMixerTrack,
   sliceAudioPeaksForClip,
   sliceClipAtTick,
+  computePatternSwingOffsetTicks,
 } from '../src/model/operations';
 import { parseJbeatString, serializeJbeatWithSamples } from '../src/model/jbeatCodec';
 import { JeangBeatAudioEngine } from '../src/audio/audioEngine';
@@ -436,6 +438,40 @@ function makeMinimalProject(): Project {
 // 1. Playlist Audio Routing Tests
 // ---------------------------------------------------------------------------
 
+test('Swing offset follows each pattern grid, including 12/8 triplet steps', () => {
+  assert.ok(Math.abs(computePatternSwingOffsetTicks(24, 24, 0.6) - 7.2) < 1e-6);
+  assert.ok(Math.abs(computePatternSwingOffsetTicks(32, 32, 0.6) - 9.6) < 1e-6);
+  assert.equal(computePatternSwingOffsetTicks(0, 32, 0.6), 0);
+  assert.equal(computePatternSwingOffsetTicks(16, 32, 0.6), 0);
+  assert.equal(computePatternSwingOffsetTicks(32, 32, 0), 0);
+});
+
+test('Audio clip fade envelope starts and ends at zero and handles overlapping fades safely', () => {
+  const clip: AudioClip = {
+    type: 'audio',
+    id: 99,
+    trackId: 1,
+    startTick: 0,
+    lengthTicks: TICKS_PER_BAR,
+    sampleId: 'smp_loop',
+    name: 'Faded clip',
+    gain: 0.8,
+    fadeInSec: 0.5,
+    fadeOutSec: 0.5,
+    color: 2,
+    muted: false,
+  };
+  const points = computeAudioClipEnvelopePoints(clip, 0, 2, 2);
+  assert.deepEqual(points.map((p) => Number(p.elapsedSec.toFixed(2))), [0, 0.5, 1.5, 2]);
+  assert.deepEqual(points.map((p) => Number(p.value.toFixed(2))), [0, 1, 1, 0]);
+
+  const shortClip = { ...clip, fadeInSec: 1.5, fadeOutSec: 1.5 };
+  const overlapping = computeAudioClipEnvelopePoints(shortClip, 0, 2, 2);
+  assert.equal(overlapping[0].value, 0);
+  assert.equal(overlapping[overlapping.length - 1].value, 0);
+  assert.ok(overlapping.every((p) => p.value >= 0 && p.value <= 1));
+});
+
 test('Playlist audio routing resolves per-clip override, track default, and legacy Master fallback', () => {
   const project = makeMinimalProject();
 
@@ -538,8 +574,49 @@ test('Playlist audio clips route into the assigned Mixer insert in both live pla
   assert.notEqual(offlineInsertNodes[0].id, offlineInsertNodes[1].id);
 });
 
+test('Offline audio clip rendering schedules gain ramps for non-destructive fades', async () => {
+  const { engine, offlineContexts } = makeEngineWithMocks();
+  const project = makeMinimalProject();
+  project.song.clips = [
+    {
+      type: 'audio',
+      id: 250,
+      trackId: 1,
+      startTick: 0,
+      lengthTicks: TICKS_PER_BAR,
+      sampleId: 'smp_loop',
+      name: 'Fade test',
+      gain: 0.8,
+      fadeInSec: 0.5,
+      fadeOutSec: 0.5,
+      color: 2,
+      muted: false,
+    },
+  ];
+  engine.registerSampleBuffer('smp_loop', createAudioBuffer(8));
+  await engine.renderToWav(project, { scope: 'SONG', bitDepth: 16, normalize: false });
+
+  const source = offlineContexts[0].bufferSources[0];
+  assert.ok(source);
+  const clipGain = source.connectedTo[0] as MockGainNode;
+  assert.deepEqual(
+    clipGain.gain.events.map((event) => ({
+      op: event.op,
+      value: Number(event.value?.toFixed(2)),
+      time: Number(event.time?.toFixed(2)),
+    })),
+    [
+      { op: 'setValueAtTime', value: 0, time: 0 },
+      { op: 'linearRampToValueAtTime', value: 0.8, time: 0.5 },
+      { op: 'linearRampToValueAtTime', value: 0.8, time: 1.5 },
+      { op: 'linearRampToValueAtTime', value: 0, time: 2 },
+    ]
+  );
+});
+
 test('.jbeat codec preserves mixerTrack and sourceOffsetSec and loads legacy projects cleanly', () => {
   const project = makeMinimalProject();
+  project.variationPair = { a: 1, b: null };
   project.song.clips = [
     {
       type: 'audio',
@@ -550,6 +627,8 @@ test('.jbeat codec preserves mixerTrack and sourceOffsetSec and loads legacy pro
       sampleId: 'smp_loop',
       name: 'Loop Slice',
       gain: 0.85,
+      fadeInSec: 0.25,
+      fadeOutSec: 0.75,
       color: 2,
       muted: false,
       mixerTrack: 5,
@@ -566,6 +645,9 @@ test('.jbeat codec preserves mixerTrack and sourceOffsetSec and loads legacy pro
   assert.ok(decodedClip && decodedClip.type === 'audio');
   assert.equal(decodedClip.mixerTrack, 5);
   assert.equal(decodedClip.sourceOffsetSec, 1.75);
+  assert.equal(decodedClip.fadeInSec, 0.25);
+  assert.equal(decodedClip.fadeOutSec, 0.75);
+  assert.deepEqual(decoded.project.variationPair, { a: 1, b: null });
 
   // Legacy project JSON without mixerTrack or sourceOffsetSec
   const legacyRaw = JSON.stringify({
@@ -702,6 +784,8 @@ test('Splitting an audio clip advances right-hand sourceOffsetSec accurately and
     sampleId: 'smp_loop',
     name: 'Guitar Loop',
     gain: 1,
+    fadeInSec: 0.2,
+    fadeOutSec: 0.4,
     color: 2,
     muted: false,
     mixerTrack: 4,
@@ -714,6 +798,10 @@ test('Splitting an audio clip advances right-hand sourceOffsetSec accurately and
   const [left1, right1] = split1;
   assert.equal(left1.type, 'audio');
   assert.equal(right1.type, 'audio');
+  assert.equal(left1.fadeInSec, 0.2);
+  assert.equal(left1.fadeOutSec, undefined);
+  assert.equal(right1.fadeInSec, undefined);
+  assert.equal(right1.fadeOutSec, 0.4);
   assert.equal(left1.lengthTicks, 288);
   assert.equal(left1.sourceOffsetSec, 0.5);
   assert.equal(right1.startTick, 288);
@@ -768,6 +856,7 @@ test('Offline LOOP export renders audio clips already in progress before loop st
       sampleId: 'smp_loop',
       name: 'Long Guitar Stem',
       gain: 0.9,
+      fadeOutSec: 1.0,
       color: 2,
       muted: false,
       sourceOffsetSec: 0.25,
@@ -809,6 +898,11 @@ test('Offline LOOP export renders audio clips already in progress before loop st
   assert.ok(Math.abs(preLoopStart.when - 0) < 1e-6);
   assert.ok(Math.abs((preLoopStart.offset ?? 0) - 2.25) < 1e-6);
   assert.ok(Math.abs((preLoopStart.duration ?? 0) - 2.0) < 1e-6);
+  const preLoopGain = offCtx.bufferSources[0].connectedTo[0] as MockGainNode;
+  assert.ok(
+    preLoopGain.gain.events.every((event) => event.value !== 0),
+    'The clip fade-out occurs after this loop range and must not fade the rendered segment'
+  );
 
   // Second source: the in-loop clip triggered 1.0s into the loop, clamped to remaining 1.0s of loop
   const inLoopStart = offCtx.bufferSources[1].startCalls[0];
