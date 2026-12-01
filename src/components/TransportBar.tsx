@@ -318,10 +318,10 @@ export const TransportBar: React.FC<TransportBarProps> = ({ store }) => {
     <>
       <header
         ref={headerRef}
-        className="h-12 bg-[#14171D] border-b border-[#2E3342] px-2 md:px-3 flex items-center justify-between gap-1.5 md:gap-2.5 shrink-0 z-40"
+        className="grid grid-cols-[minmax(0,1fr)_auto] grid-rows-2 items-center bg-[#14171D] border-b border-[#2E3342] px-2 pb-1 gap-x-1.5 gap-y-1 md:h-12 md:grid-rows-1 md:flex md:justify-between md:gap-2.5 md:px-3 md:pt-0 md:pb-0 shrink-0 z-40"
       >
         {/* Left Zone: Browser Drawer Toggle + Brand (sm+) + Desktop 4-View Tabs (md+) */}
-        <div className="flex items-center gap-1.5 md:gap-2.5 min-w-0 shrink-0">
+        <div className="col-start-1 row-start-1 flex items-center gap-1.5 md:gap-2.5 min-w-0 shrink-0">
           <button
             onClick={() => setBrowserOpen(!browserOpen)}
             title="Toggle Sound Browser"
@@ -367,12 +367,12 @@ export const TransportBar: React.FC<TransportBarProps> = ({ store }) => {
         </div>
 
         {/* Center Zone: Core FL Transport (always visible, zero overlap at 360px+) */}
-        <div className="flex items-center gap-1.5 md:gap-2 shrink-0">
+        <div className="col-span-2 row-start-2 flex items-center gap-1 md:gap-2 min-w-0 w-full justify-between md:col-span-1 md:row-start-auto md:w-auto md:flex-1 md:justify-center shrink-0">
           {/* PAT / SONG Mode Switch */}
-          <div className="flex flex-col bg-[#0F1115] border border-[#2E3342] rounded p-0.5 shrink-0">
+          <div className="flex flex-row md:flex-col bg-[#0F1115] border border-[#2E3342] rounded p-0.5 shrink-0">
             <button
               onClick={() => setPlayMode('PAT')}
-              className={`px-1.5 py-[3px] text-[9px] font-mono font-bold leading-none rounded-xs transition-colors whitespace-nowrap ${
+              className={`h-7 min-w-8 px-2 md:h-auto md:min-w-0 md:px-1.5 md:py-[3px] text-[9px] font-mono font-bold leading-none rounded-xs transition-colors whitespace-nowrap ${
                 playMode === 'PAT'
                   ? 'bg-[#F2B33D] text-[#1A1400]'
                   : 'text-[#9AA1B2] hover:text-[#E8EAF0]'
@@ -383,7 +383,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({ store }) => {
             </button>
             <button
               onClick={() => setPlayMode('SONG')}
-              className={`px-1.5 py-[3px] text-[9px] font-mono font-bold leading-none rounded-xs transition-colors whitespace-nowrap ${
+              className={`h-7 min-w-8 px-2 md:h-auto md:min-w-0 md:px-1.5 md:py-[3px] text-[9px] font-mono font-bold leading-none rounded-xs transition-colors whitespace-nowrap ${
                 playMode === 'SONG'
                   ? 'bg-[#3DD6C6] text-[#081A18]'
                   : 'text-[#9AA1B2] hover:text-[#E8EAF0]'
@@ -796,7 +796,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({ store }) => {
         </div>
 
         {/* Right Zone: Desktop Controls (md+) + Mobile Studio Menu Trigger (< xl / < md) */}
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="col-start-2 row-start-1 flex items-center justify-self-end gap-1.5 shrink-0">
           {/* Desktop Undo/Redo */}
           <div className="hidden xl:flex items-center gap-0.5 bg-[#181B22] border border-[#2E3342] rounded-md p-0.5">
             <button

@@ -21,7 +21,12 @@ import {
   resolveAudioClipMixerTrack,
 } from '../model/operations';
 import { ActiveVoiceHandle, getNoiseBuffer, midiToFreq, triggerInstrumentVoice } from './drumSynth';
-import { MixerGraphHandle, buildMixerGraph, mixerTopologySignature } from './mixerGraph';
+import {
+  MixerGraphHandle,
+  buildMixerGraph,
+  mixerTopologySignature,
+  setTargetIfChanged,
+} from './mixerGraph';
 import { encodeAudioBufferToWav } from '../model/sampleDb';
 
 interface ScheduledEvent {
@@ -624,6 +629,28 @@ export class JeangBeatAudioEngine {
     );
   }
 
+  /** Render a built-in drum voice once to a compact, reusable PCM WAV sample. */
+  public async renderDrumInstrumentToWav(instrument: Instrument): Promise<Blob> {
+    if (instrument.type !== 'drum') {
+      throw new Error('Only built-in drum instruments can be rendered as one-shot clips');
+    }
+    const sampleRate = 44100;
+    const durationSec = 2;
+    const offline = this.createOfflineAudioContextFn
+      ? this.createOfflineAudioContextFn(2, Math.ceil(sampleRate * durationSec), sampleRate)
+      : new OfflineAudioContext(2, Math.ceil(sampleRate * durationSec), sampleRate);
+    triggerInstrumentVoice(offline, offline.destination, instrument, {
+      time: 0,
+      durationSec: 0.5,
+      pitch: ROOT_PITCH,
+      velocity: 0.95,
+      pan: 0,
+      sampleBuffers: this.sampleBuffers,
+    });
+    const rendered = await offline.startRendering();
+    return encodeAudioBufferToWav(rendered, 16, false);
+  }
+
   private getLoopRange(project: Project): { start: number; end: number } {
     if (this.playMode === 'PAT') {
       const pat =
@@ -876,23 +903,23 @@ export class JeangBeatAudioEngine {
           const target = clip.target;
           if (target.type === 'mixer_volume') {
             const bus = graph.tracks.get(target.track);
-            bus?.fader.gain.setTargetAtTime(faderGain(val), sliceAudioTime, 0.015);
+            if (bus) setTargetIfChanged(bus.fader.gain, faderGain(val), sliceAudioTime, 0.015);
           } else if (target.type === 'mixer_pan') {
             const bus = graph.tracks.get(target.track);
-            bus?.panner?.pan.setTargetAtTime(val * 2 - 1, sliceAudioTime, 0.015);
+            if (bus?.panner) setTargetIfChanged(bus.panner.pan, val * 2 - 1, sliceAudioTime, 0.015);
           } else if (target.type === 'effect_mix') {
             const bus = graph.tracks.get(target.track);
             const m = bus?.effectMixNodes.get(target.slotId);
             if (m) {
-              m.wet.gain.setTargetAtTime(val, sliceAudioTime, 0.015);
-              m.dry.gain.setTargetAtTime(1 - val, sliceAudioTime, 0.015);
+              setTargetIfChanged(m.wet.gain, val, sliceAudioTime, 0.015);
+              setTargetIfChanged(m.dry.gain, 1 - val, sliceAudioTime, 0.015);
             }
           } else if (target.type === 'filter_cutoff') {
             const bus = graph.tracks.get(target.track);
             const f = bus?.effectFilterNodes.get(target.slotId);
             if (f) {
               const hz = 80 * Math.pow(200, val);
-              f.frequency.setTargetAtTime(hz, sliceAudioTime, 0.015);
+              setTargetIfChanged(f.frequency, hz, sliceAudioTime, 0.015);
             }
           }
         }

@@ -24,7 +24,13 @@ import {
 } from '../src/model/operations';
 import { parseJbeatString, serializeJbeatWithSamples } from '../src/model/jbeatCodec';
 import { JeangBeatAudioEngine } from '../src/audio/audioEngine';
+import { buildMixerGraph, setTargetIfChanged } from '../src/audio/mixerGraph';
 import { getPadGlideOptions, mapPadVelocityFromY } from '../src/model/padVelocity';
+import {
+  drumInstrumentCacheKey,
+  drumSampleCacheId,
+  shouldRenderDrumDropAsAudio,
+} from '../src/model/drumClip';
 import {
   createChannelStemProject,
   encodeWavBlobToMp3,
@@ -372,6 +378,35 @@ function makeEngineWithMocks(
   return { engine, liveCtx, offlineContexts };
 }
 
+test('Mixer live updates skip unchanged AudioParam targets and still schedule changed values', () => {
+  const mixer = createDefaultMixer();
+  const context = new MockBaseAudioContext();
+  const graph = buildMixerGraph(context as unknown as BaseAudioContext, mixer, 120, false);
+  const countTargetEvents = () =>
+    context.allNodes
+      .flatMap((node) => Object.values(node).filter((value): value is MockAudioParam => value instanceof MockAudioParam))
+      .reduce((count, param) => count + param.events.filter((event) => event.op === 'setTargetAtTime').length, 0);
+
+  graph.updateLiveParams(mixer, 120);
+  const firstUpdateCount = countTargetEvents();
+  graph.updateLiveParams(mixer, 120);
+  assert.equal(countTargetEvents(), firstUpdateCount);
+
+  const automatedFader = graph.tracks.get(1)!.fader.gain;
+  setTargetIfChanged(automatedFader, 0.2, context.currentTime, 0.015);
+  const afterAutomation = countTargetEvents();
+  graph.updateLiveParams(mixer, 120);
+  assert.equal(countTargetEvents(), afterAutomation + 1);
+
+  const changedMixer = {
+    ...mixer,
+    tracks: mixer.tracks.map((track) => (track.index === 1 ? { ...track, volume: 0.65 } : track)),
+  };
+  graph.updateLiveParams(changedMixer, 120);
+  assert.equal(countTargetEvents(), afterAutomation + 2);
+  graph.dispose();
+});
+
 function makeMinimalProject(): Project {
   const base = createEmptyProject('Test Project');
   return {
@@ -470,6 +505,45 @@ function makeMinimalProject(): Project {
     ],
   };
 }
+
+test('Built-in drum one-shots have stable per-configuration cache keys, not 808/synth keys', () => {
+  const kick = { type: 'drum' as const, sound: 'KICK' as const, tune: 0, decay: 0.9, chokeGroup: 0 };
+  assert.equal(drumInstrumentCacheKey(kick), drumInstrumentCacheKey({ ...kick }));
+  assert.notEqual(drumInstrumentCacheKey(kick), drumInstrumentCacheKey({ ...kick, tune: 1 }));
+  assert.notEqual(drumSampleCacheId({ ...kick, tune: -1 }), drumSampleCacheId({ ...kick, tune: 1 }));
+  assert.equal(shouldRenderDrumDropAsAudio(kick), true);
+  assert.equal(shouldRenderDrumDropAsAudio(kick, 'existing-sample'), false);
+  assert.equal(
+    shouldRenderDrumDropAsAudio({ type: 'bass808', decay: 1, glide: 0.1, drive: 0.3, punch: 0.4, tune: 0 }),
+    false
+  );
+  assert.equal(
+    shouldRenderDrumDropAsAudio({ type: 'synth', waveform: 'SINE', cutoff: 0.5, resonance: 0.2, attack: 0.01, decay: 0.2, sustain: 0.5, release: 0.2, detune: 0, envAmount: 0.2 }),
+    false
+  );
+  assert.equal(
+    drumInstrumentCacheKey({ type: 'bass808', decay: 1, glide: 0.1, drive: 0.3, punch: 0.4, tune: 0 }),
+    null
+  );
+  assert.equal(
+    drumInstrumentCacheKey({ type: 'synth', waveform: 'SINE', cutoff: 0.5, resonance: 0.2, attack: 0.01, decay: 0.2, sustain: 0.5, release: 0.2, detune: 0, envAmount: 0.2 }),
+    null
+  );
+});
+
+test('Built-in drum one-shot offline renderer produces a playable WAV sample', async () => {
+  const { engine, offlineContexts } = makeEngineWithMocks();
+  const wav = await engine.renderDrumInstrumentToWav({
+    type: 'drum', sound: 'KICK', tune: 0, decay: 0.9, chokeGroup: 0,
+  });
+  assert.equal(wav.type, 'audio/wav');
+  assert.ok(wav.size > 44);
+  assert.equal(offlineContexts.length, 1);
+  assert.equal(offlineContexts[0].oscillators.length, 2);
+  const header = new Uint8Array(await wav.slice(0, 12).arrayBuffer());
+  assert.equal(String.fromCharCode(...header.slice(0, 4)), 'RIFF');
+  assert.equal(String.fromCharCode(...header.slice(8, 12)), 'WAVE');
+});
 
 test('Perform pad velocity maps upper/lower touch zones and supports full velocity', () => {
   assert.equal(mapPadVelocityFromY(0, 0, 100), 40);
@@ -974,6 +1048,16 @@ test('Offline audio clip rendering schedules gain ramps for non-destructive fade
 
 test('.jbeat codec preserves mixerTrack and sourceOffsetSec and loads legacy projects cleanly', () => {
   const project = makeMinimalProject();
+  const drumSourceKey = 'builtin-drum-v1:KICK:-1:0.9:0';
+  project.samples.push({
+    id: 'smp_drum_cache_test',
+    name: 'Rendered Kick',
+    durationSec: 0.4,
+    sampleRate: 44100,
+    peaks: [0.8, 0.4],
+    category: 'Drums',
+    sourceInstrumentKey: drumSourceKey,
+  });
   project.variationPair = { a: 1, b: null };
   project.song.clips = [
     {
@@ -1006,6 +1090,10 @@ test('.jbeat codec preserves mixerTrack and sourceOffsetSec and loads legacy pro
   assert.equal(decodedClip.fadeInSec, 0.25);
   assert.equal(decodedClip.fadeOutSec, 0.75);
   assert.deepEqual(decoded.project.variationPair, { a: 1, b: null });
+  assert.equal(
+    decoded.project.samples.find((sample) => sample.id === 'smp_drum_cache_test')?.sourceInstrumentKey,
+    drumSourceKey
+  );
 
   // Legacy project JSON without mixerTrack or sourceOffsetSec
   const legacyRaw = JSON.stringify({

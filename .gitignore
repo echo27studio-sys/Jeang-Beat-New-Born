@@ -7,4 +7,6 @@ coverage/
 .env*
 !.env.example
 android/
+!capacitor-plugins/folder-import/android/
+!capacitor-plugins/folder-import/android/**
 release-apk/

@@ -45,6 +45,11 @@ import {
 } from '../model/sampleDb';
 import { saveOrShareFile } from '../model/platformExport';
 import { audioEngine } from '../audio/audioEngine';
+import {
+  drumInstrumentCacheKey,
+  drumSampleCacheId,
+  shouldRenderDrumDropAsAudio,
+} from '../model/drumClip';
 
 const AUTOSAVE_KEY = 'jeang_beat_3_autosave_v1';
 const FAVORITES_KEY = 'jeang_beat_3_favorites_v1';
@@ -67,7 +72,7 @@ export interface ToastMessage {
 }
 
 export interface AudioImportItem {
-  file: File;
+  file: Pick<File, 'name' | 'type' | 'arrayBuffer'>;
   relativePath?: string;
 }
 
@@ -79,7 +84,7 @@ export interface ImportProgress {
 
 const AUDIO_FILE_EXT_RE = /\.(wav|mp3|ogg|m4a|flac|aac|aif|aiff|webm|opus)$/i;
 
-function isSupportedAudioFile(file: File, relativePath?: string): boolean {
+function isSupportedAudioFile(file: Pick<File, 'name' | 'type'>, relativePath?: string): boolean {
   const name = file.name || '';
   if (!name || name.startsWith('.')) return false;
   if (relativePath && /(^|\/)(__MACOSX|\.)/.test(relativePath)) return false;
@@ -185,6 +190,7 @@ export function useStudioStore() {
   countInBeatRef.current = countInBeat;
   const pausedByLifecycleRef = useRef(false);
   const countInTimersRef = useRef<number[]>([]);
+  const drumRenderPromisesRef = useRef(new Map<string, Promise<SampleAsset>>());
 
   const clearCountIn = useCallback(() => {
     for (const id of countInTimersRef.current) {
@@ -518,16 +524,16 @@ export function useStudioStore() {
     async (
       files: FileList | File[] | AudioImportItem[]
     ): Promise<{ imported: number; rootFolders: string[]; assets: SampleAsset[] }> => {
-      const rawItems: AudioImportItem[] = Array.from(files as ArrayLike<File | AudioImportItem>).map(
-        (entry) => {
-          if (entry instanceof File) {
-            const rel =
-              (entry as File & { webkitRelativePath?: string }).webkitRelativePath || undefined;
-            return { file: entry, relativePath: rel };
-          }
-          return entry;
+      const rawItems: AudioImportItem[] = Array.from(
+        files as ArrayLike<File | AudioImportItem>
+      ).map((entry) => {
+        if ('file' in entry) return entry;
+        if (typeof File !== 'undefined' && entry instanceof File) {
+          const rel = (entry as File & { webkitRelativePath?: string }).webkitRelativePath || undefined;
+          return { file: entry, relativePath: rel };
         }
-      );
+        return { file: entry as File };
+      });
 
       const audioItems = rawItems.filter(({ file, relativePath }) =>
         isSupportedAudioFile(file, relativePath)
@@ -785,8 +791,91 @@ export function useStudioStore() {
     [commitProject, showToast]
   );
 
+  const ensureBuiltinDrumSample = useCallback(
+    async (payload: BrowserDragPayload): Promise<SampleAsset> => {
+      const sourceInstrumentKey = drumInstrumentCacheKey(payload.instrument);
+      if (!sourceInstrumentKey || payload.instrument.type !== 'drum') {
+        throw new Error('Only built-in drum one-shots can be rendered as audio clips');
+      }
+
+      const renderAndCache = async (sampleId: string): Promise<AudioBuffer> => {
+        const wav = await audioEngine.renderDrumInstrumentToWav(payload.instrument);
+        const wavBytes = await wav.arrayBuffer();
+        const rendered = await audioEngine.decodeAndRegisterSample(sampleId, wavBytes);
+        await saveSampleBufferToDb(sampleId, wavBytes, payload.name);
+        return rendered;
+      };
+
+      const existing = projectRef.current.samples.find(
+        (sample) => sample.sourceInstrumentKey === sourceInstrumentKey
+      );
+      if (existing) {
+        if (!audioEngine.hasSampleBuffer(existing.id)) {
+          const saved = await loadSampleBufferFromDb(existing.id);
+          if (saved) {
+            await audioEngine.decodeAndRegisterSample(existing.id, saved);
+          } else {
+            await renderAndCache(existing.id);
+          }
+        }
+        return existing;
+      }
+
+      const pending = drumRenderPromisesRef.current.get(sourceInstrumentKey);
+      if (pending) return pending;
+
+      const renderPromise = (async () => {
+        const sampleId = drumSampleCacheId(payload.instrument);
+        if (!sampleId) throw new Error('Could not create a stable sample ID for this drum sound');
+        const rendered = await renderAndCache(sampleId);
+        const sample: SampleAsset = {
+          id: sampleId,
+          name: payload.name,
+          durationSec: rendered.duration,
+          sampleRate: rendered.sampleRate,
+          peaks: extractPeaksFromAudioBuffer(rendered, 48),
+          category: 'Drums',
+          sourceInstrumentKey,
+        };
+        commitProject((prev) =>
+          prev.samples.some((item) => item.sourceInstrumentKey === sourceInstrumentKey)
+            ? prev
+            : { ...prev, samples: [sample, ...prev.samples] }
+        );
+        return sample;
+      })();
+      drumRenderPromisesRef.current.set(sourceInstrumentKey, renderPromise);
+      try {
+        return await renderPromise;
+      } finally {
+        if (drumRenderPromisesRef.current.get(sourceInstrumentKey) === renderPromise) {
+          drumRenderPromisesRef.current.delete(sourceInstrumentKey);
+        }
+      }
+    },
+    [commitProject]
+  );
+
   const handleDropSoundOnPlaylist = useCallback(
-    (payload: BrowserDragPayload, trackId?: number, startTick?: number) => {
+    function addPlaylistSound(
+      payload: BrowserDragPayload,
+      trackId?: number,
+      startTick?: number
+    ) {
+      if (shouldRenderDrumDropAsAudio(payload.instrument, payload.sampleId)) {
+        void ensureBuiltinDrumSample(payload)
+          .then((sample) =>
+            addPlaylistSound({ ...payload, kind: 'sample', sampleId: sample.id }, trackId, startTick)
+          )
+          .catch((error) => {
+            showToast(
+              error instanceof Error ? `Could not create drum clip: ${error.message}` : 'Could not create drum clip',
+              'error'
+            );
+          });
+        return;
+      }
+
       const proj = projectRef.current;
       const resolvedTrack =
         (trackId !== undefined ? proj.song.tracks.find((t) => t.id === trackId) : undefined) ??
@@ -892,7 +981,7 @@ export function useStudioStore() {
         showToast(`Added "${payload.name}" clip to ${resolvedTrack.name}`);
       }
     },
-    [commitProject, selectedPlaylistTrackId, showToast]
+    [commitProject, ensureBuiltinDrumSample, selectedPlaylistTrackId, showToast]
   );
 
   // Place multiple SampleAssets sequentially onto a Playlist track

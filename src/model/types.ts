@@ -439,6 +439,7 @@ export interface SampleAsset {
   category: 'Drums' | '808 & Synth' | 'Loops' | 'Vocals' | 'FX' | 'Uploaded';
   packName?: string; // Root folder name for Sound Pack folder imports (e.g. "Metro Drumkit")
   folderPath?: string; // Relative nested folder path (e.g. "Metro Drumkit/808s")
+  sourceInstrumentKey?: string; // Stable key for a rendered built-in one-shot instrument
   bpm?: number;
   key?: string;
 }

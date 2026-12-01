@@ -1,4 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react';
+import { Capacitor } from '@capacitor/core';
 import {
   Search,
   Star,
@@ -26,6 +27,7 @@ import {
   StudioStore,
 } from '../store/useStudioStore';
 import { audioEngine } from '../audio/audioEngine';
+import { JeangBeatFolderImport } from '@jeangbeat/capacitor-folder-import';
 
 interface SoundBrowserProps {
   store: StudioStore;
@@ -190,6 +192,7 @@ export const SoundBrowser: React.FC<SoundBrowserProps> = ({ store }) => {
     handleDropSoundOnPlaylist,
     dropFolderSamplesOnPlaylist,
     setBrowserOpen,
+    showToast,
   } = store;
 
   const [query, setQuery] = useState('');
@@ -292,6 +295,38 @@ export const SoundBrowser: React.FC<SoundBrowserProps> = ({ store }) => {
     });
     if (category !== 'All' && category !== 'Uploaded') {
       setCategory('Uploaded');
+    }
+  };
+
+  const handlePickFolder = async () => {
+    if (!Capacitor.isNativePlatform() || Capacitor.getPlatform() !== 'android') {
+      folderInputRef.current?.click();
+      return;
+    }
+
+    try {
+      const picked = await JeangBeatFolderImport.pickFolder();
+      if (picked.canceled) return;
+      const items = picked.files.map((nativeFile) => ({
+        relativePath: nativeFile.relativePath,
+        file: {
+          name: nativeFile.name,
+          type: nativeFile.mimeType,
+          arrayBuffer: async () => {
+            const { data } = await JeangBeatFolderImport.readFile({ uri: nativeFile.uri });
+            const binary = atob(data);
+            const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+            return bytes.buffer;
+          },
+        },
+      }));
+      const result = await importAudioFiles(items);
+      handleImportResult(result);
+    } catch (error) {
+      showToast(
+        error instanceof Error ? `Folder import failed: ${error.message}` : 'Folder import failed',
+        'error'
+      );
     }
   };
 
@@ -566,7 +601,7 @@ export const SoundBrowser: React.FC<SoundBrowserProps> = ({ store }) => {
           </div>
           <div className="flex items-center gap-1 shrink-0">
             <button
-              onClick={() => folderInputRef.current?.click()}
+              onClick={() => void handlePickFolder()}
               title="Add Sound Pack folder (preserves subfolders like FL Studio)"
               className="h-7 lg:h-6 px-2 rounded bg-[#222632] hover:bg-[#2C3242] border border-[#F2B33D]/40 text-[11px] font-medium text-[#F2B33D] flex items-center gap-1 transition-colors whitespace-nowrap shrink-0"
             >
@@ -704,7 +739,7 @@ export const SoundBrowser: React.FC<SoundBrowserProps> = ({ store }) => {
               {category === 'Uploaded' && (
                 <div className="flex items-center justify-center gap-2">
                   <button
-                    onClick={() => folderInputRef.current?.click()}
+                    onClick={() => void handlePickFolder()}
                     className="px-3 py-1.5 rounded bg-[#F2B33D] hover:bg-[#F5C05B] text-xs font-semibold text-[#1A1400] flex items-center gap-1"
                   >
                     <FolderPlus className="w-3.5 h-3.5" />

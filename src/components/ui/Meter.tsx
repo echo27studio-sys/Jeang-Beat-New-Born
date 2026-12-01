@@ -27,7 +27,27 @@ export const StereoMeter: React.FC<StereoMeterProps> = ({
 
     let rafId = 0;
     let lastAccessibleUpdate = 0;
-    const draw = () => {
+    let lastDraw = 0;
+    let lastPeakUpdate = 0;
+    const dpr = window.devicePixelRatio || 1;
+    const w = width * dpr;
+    const h = height * dpr;
+    canvas.width = w;
+    canvas.height = h;
+    const meterGradient = ctx.createLinearGradient(0, h, 0, 0);
+    meterGradient.addColorStop(0, '#3DD6C6');
+    meterGradient.addColorStop(0.62, '#4CD964');
+    meterGradient.addColorStop(0.84, '#F2B33D');
+    meterGradient.addColorStop(1, '#E5484D');
+
+    const draw = (frameTime: number) => {
+      if (frameTime - lastDraw < 33) {
+        rafId = requestAnimationFrame(draw);
+        return;
+      }
+      const peakDecay = Math.pow(0.96, (frameTime - lastPeakUpdate) / 16.67);
+      lastDraw = frameTime;
+      lastPeakUpdate = frameTime;
       const { left, right } = audioEngine.getTrackMeter(trackIndex);
       const lNorm = Math.min(1, Math.pow(left, 0.65));
       const rNorm = Math.min(1, Math.pow(right, 0.65));
@@ -43,16 +63,8 @@ export const StereoMeter: React.FC<StereoMeterProps> = ({
         lastAccessibleUpdate = now;
       }
 
-      peakHoldRef.current.l = Math.max(lNorm, peakHoldRef.current.l * 0.96);
-      peakHoldRef.current.r = Math.max(rNorm, peakHoldRef.current.r * 0.96);
-
-      const dpr = window.devicePixelRatio || 1;
-      const w = width * dpr;
-      const h = height * dpr;
-      if (canvas.width !== w || canvas.height !== h) {
-        canvas.width = w;
-        canvas.height = h;
-      }
+      peakHoldRef.current.l = Math.max(lNorm, peakHoldRef.current.l * peakDecay);
+      peakHoldRef.current.r = Math.max(rNorm, peakHoldRef.current.r * peakDecay);
 
       ctx.clearRect(0, 0, w, h);
       ctx.fillStyle = '#0F1115';
@@ -61,13 +73,7 @@ export const StereoMeter: React.FC<StereoMeterProps> = ({
       const barW = Math.floor((w - 3 * dpr) / 2);
       const drawBar = (x: number, level: number, hold: number) => {
         const fillH = Math.round(level * h);
-        const grad = ctx.createLinearGradient(0, h, 0, 0);
-        grad.addColorStop(0, '#3DD6C6');
-        grad.addColorStop(0.62, '#4CD964');
-        grad.addColorStop(0.84, '#F2B33D');
-        grad.addColorStop(1, '#E5484D');
-
-        ctx.fillStyle = grad;
+        ctx.fillStyle = meterGradient;
         ctx.fillRect(x, h - fillH, barW, fillH);
 
         // Segment grooves

@@ -97,6 +97,30 @@ export function mixerTopologySignature(mixer: Mixer): string {
 }
 
 const reverbImpulseCache = new WeakMap<BaseAudioContext, Map<string, AudioBuffer>>();
+const lastAudioParamTargets = new WeakMap<AudioParam, number>();
+const lastWaveShaperCurves = new WeakMap<WaveShaperNode, string>();
+
+export function setTargetIfChanged(
+  param: AudioParam,
+  value: number,
+  time: number,
+  smoothing: number
+): void {
+  const previous = lastAudioParamTargets.get(param);
+  if (previous !== undefined && Math.abs(previous - value) < 1e-7) return;
+  lastAudioParamTargets.set(param, value);
+  param.setTargetAtTime(value, time, smoothing);
+}
+
+function setCurveIfChanged(
+  shaper: WaveShaperNode,
+  signature: string,
+  createCurve: () => Float32Array<ArrayBuffer>
+): void {
+  if (lastWaveShaperCurves.get(shaper) === signature) return;
+  shaper.curve = createCurve();
+  lastWaveShaperCurves.set(shaper, signature);
+}
 
 function getReverbImpulse(ctx: BaseAudioContext, decaySec: number, dampingHz: number): AudioBuffer {
   let ctxMap = reverbImpulseCache.get(ctx);
@@ -322,20 +346,21 @@ export function buildMixerGraph(
           track.index === 0
             ? !track.muted
             : !track.muted && (!nextAnySolo || track.solo);
-        bus.fader.gain.setTargetAtTime(
+        setTargetIfChanged(
+          bus.fader.gain,
           isAudible ? faderGain(safeNum(track.volume, 0.8, 0, 1.25)) : 0,
           now,
           0.012
         );
         if (bus.panner) {
-          bus.panner.pan.setTargetAtTime(safeNum(track.pan, 0, -1, 1), now, 0.012);
+          setTargetIfChanged(bus.panner.pan, safeNum(track.pan, 0, -1, 1), now, 0.012);
         }
 
         const sends = Array.isArray(track.sends) ? track.sends : [];
         for (const send of sends) {
           const sg = bus.sendGains.get(send.target);
           if (sg) {
-            sg.gain.setTargetAtTime(safeNum(send.level, 0, 0, 1), now, 0.015);
+            setTargetIfChanged(sg.gain, safeNum(send.level, 0, 0, 1), now, 0.015);
           }
         }
 
@@ -345,8 +370,8 @@ export function buildMixerGraph(
           const mixPair = bus.effectMixNodes.get(slot.id);
           if (mixPair) {
             const mix = safeNum(slot.mix, 1, 0, 1);
-            mixPair.dry.gain.setTargetAtTime(1 - mix, now, 0.012);
-            mixPair.wet.gain.setTargetAtTime(mix, now, 0.012);
+            setTargetIfChanged(mixPair.dry.gain, 1 - mix, now, 0.012);
+            setTargetIfChanged(mixPair.wet.gain, mix, now, 0.012);
           }
 
           const ref = bus.effectLiveRefs.get(slot.id);
@@ -355,19 +380,19 @@ export function buildMixerGraph(
 
           try {
             if (ref.eq) {
-              ref.eq.low.frequency.setTargetAtTime(safeNum(p[0], 100, 20, 20000), now, 0.015);
-              ref.eq.low.gain.setTargetAtTime(safeNum(p[1], 0, -24, 24), now, 0.015);
-              ref.eq.mid.frequency.setTargetAtTime(safeNum(p[2], 1200, 20, 20000), now, 0.015);
-              ref.eq.mid.gain.setTargetAtTime(safeNum(p[3], 0, -24, 24), now, 0.015);
-              ref.eq.mid.Q.setTargetAtTime(safeNum(p[4], 1.2, 0.3, 18), now, 0.015);
-              ref.eq.high.frequency.setTargetAtTime(safeNum(p[5], 8000, 20, 20000), now, 0.015);
-              ref.eq.high.gain.setTargetAtTime(safeNum(p[6], 0, -24, 24), now, 0.015);
+              setTargetIfChanged(ref.eq.low.frequency, safeNum(p[0], 100, 20, 20000), now, 0.015);
+              setTargetIfChanged(ref.eq.low.gain, safeNum(p[1], 0, -24, 24), now, 0.015);
+              setTargetIfChanged(ref.eq.mid.frequency, safeNum(p[2], 1200, 20, 20000), now, 0.015);
+              setTargetIfChanged(ref.eq.mid.gain, safeNum(p[3], 0, -24, 24), now, 0.015);
+              setTargetIfChanged(ref.eq.mid.Q, safeNum(p[4], 1.2, 0.3, 18), now, 0.015);
+              setTargetIfChanged(ref.eq.high.frequency, safeNum(p[5], 8000, 20, 20000), now, 0.015);
+              setTargetIfChanged(ref.eq.high.gain, safeNum(p[6], 0, -24, 24), now, 0.015);
             } else if (ref.comp) {
-              ref.comp.node.threshold.setTargetAtTime(safeNum(p[0], -18, -60, 0), now, 0.015);
-              ref.comp.node.ratio.setTargetAtTime(safeNum(p[1], 4, 1, 20), now, 0.015);
-              ref.comp.node.attack.setTargetAtTime(safeNum(p[2], 10, 1, 500) / 1000, now, 0.015);
-              ref.comp.node.release.setTargetAtTime(safeNum(p[3], 120, 20, 1000) / 1000, now, 0.015);
-              ref.comp.makeup.gain.setTargetAtTime(Math.pow(10, safeNum(p[4], 2, -12, 24) / 20), now, 0.015);
+              setTargetIfChanged(ref.comp.node.threshold, safeNum(p[0], -18, -60, 0), now, 0.015);
+              setTargetIfChanged(ref.comp.node.ratio, safeNum(p[1], 4, 1, 20), now, 0.015);
+              setTargetIfChanged(ref.comp.node.attack, safeNum(p[2], 10, 1, 500) / 1000, now, 0.015);
+              setTargetIfChanged(ref.comp.node.release, safeNum(p[3], 120, 20, 1000) / 1000, now, 0.015);
+              setTargetIfChanged(ref.comp.makeup.gain, Math.pow(10, safeNum(p[4], 2, -12, 24) / 20), now, 0.015);
               for (const sc of sidechains) {
                 if (sc.slotId === slot.id) {
                   sc.thresholdDb = safeNum(p[0], -24, -60, 0);
@@ -377,27 +402,33 @@ export function buildMixerGraph(
                 }
               }
             } else if (ref.limiter) {
-              ref.limiter.comp.threshold.setTargetAtTime(safeNum(p[0], -0.5, -18, 0), now, 0.015);
-              ref.limiter.drive.gain.setTargetAtTime(Math.pow(10, safeNum(p[1], 1.5, -6, 18) / 20), now, 0.015);
-              ref.limiter.comp.release.setTargetAtTime(safeNum(p[2], 80, 20, 1000) / 1000, now, 0.015);
+              setTargetIfChanged(ref.limiter.comp.threshold, safeNum(p[0], -0.5, -18, 0), now, 0.015);
+              setTargetIfChanged(ref.limiter.drive.gain, Math.pow(10, safeNum(p[1], 1.5, -6, 18) / 20), now, 0.015);
+              setTargetIfChanged(ref.limiter.comp.release, safeNum(p[2], 80, 20, 1000) / 1000, now, 0.015);
             } else if (ref.softClip) {
-              ref.softClip.shaper.curve = makeSoftClipCurve(safeNum(p[0], 0.72, 0.2, 0.98), safeNum(p[1], 0.45, 0, 1));
-              ref.softClip.post.gain.setTargetAtTime(Math.pow(10, safeNum(p[2], 1.5, -12, 12) / 20), now, 0.015);
+              const threshold = safeNum(p[0], 0.72, 0.2, 0.98);
+              const blend = safeNum(p[1], 0.45, 0, 1);
+              setCurveIfChanged(ref.softClip.shaper, `${threshold}:${blend}`, () =>
+                makeSoftClipCurve(threshold, blend)
+              );
+              setTargetIfChanged(ref.softClip.post.gain, Math.pow(10, safeNum(p[2], 1.5, -12, 12) / 20), now, 0.015);
             } else if (ref.delay) {
               const steps = Math.round(safeNum(p[0], 3, 1, 8));
               const stepSec = 60 / clampedTempo / 4;
-              ref.delay.node.delayTime.setTargetAtTime(Math.min(1.8, Math.max(0.01, steps * stepSec)), now, 0.02);
-              ref.delay.fb.gain.setTargetAtTime(safeNum(p[1], 0.42, 0, 0.85), now, 0.015);
-              ref.delay.tone.frequency.setTargetAtTime(safeNum(p[2], 4200, 200, 18000), now, 0.015);
+              setTargetIfChanged(ref.delay.node.delayTime, Math.min(1.8, Math.max(0.01, steps * stepSec)), now, 0.02);
+              setTargetIfChanged(ref.delay.fb.gain, safeNum(p[1], 0.42, 0, 0.85), now, 0.015);
+              setTargetIfChanged(ref.delay.tone.frequency, safeNum(p[2], 4200, 200, 18000), now, 0.015);
             } else if (ref.sat) {
-              ref.sat.shaper.curve = makeDriveCurve(safeNum(p[0], 0.35, 0, 1));
-              ref.sat.tone.frequency.setTargetAtTime(safeNum(p[1], 8000, 400, 18000), now, 0.015);
-              ref.sat.out.gain.setTargetAtTime(Math.pow(10, safeNum(p[2], 0, -18, 12) / 20), now, 0.015);
+              const drive = safeNum(p[0], 0.35, 0, 1);
+              setCurveIfChanged(ref.sat.shaper, String(drive), () => makeDriveCurve(drive));
+              setTargetIfChanged(ref.sat.tone.frequency, safeNum(p[1], 8000, 400, 18000), now, 0.015);
+              setTargetIfChanged(ref.sat.out.gain, Math.pow(10, safeNum(p[2], 0, -18, 12) / 20), now, 0.015);
             } else if (ref.filter) {
               const modeIdx = Math.round(safeNum(p[0], 0, 0, 2));
-              ref.filter.node.type = modeIdx === 1 ? 'highpass' : modeIdx === 2 ? 'bandpass' : 'lowpass';
-              ref.filter.node.frequency.setTargetAtTime(safeNum(p[1], 3200, 60, 18000), now, 0.015);
-              ref.filter.node.Q.setTargetAtTime(safeNum(p[2], 2, 0.5, 16), now, 0.015);
+              const filterType = modeIdx === 1 ? 'highpass' : modeIdx === 2 ? 'bandpass' : 'lowpass';
+              if (ref.filter.node.type !== filterType) ref.filter.node.type = filterType;
+              setTargetIfChanged(ref.filter.node.frequency, safeNum(p[1], 3200, 60, 18000), now, 0.015);
+              setTargetIfChanged(ref.filter.node.Q, safeNum(p[2], 2, 0.5, 16), now, 0.015);
             }
           } catch {
             // Isolate bad live param patch

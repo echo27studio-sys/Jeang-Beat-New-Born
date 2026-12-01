@@ -44,6 +44,54 @@ const ALL_EFFECT_TYPES: EffectType[] = [
 
 const EQ_MIN_F = 30;
 const EQ_MAX_F = 18000;
+
+const SidechainReductionReadout: React.FC<{
+  active: boolean;
+  trackIndex: number;
+}> = React.memo(({ active, trackIndex }) => {
+  const [reduction, setReduction] = useState(0);
+
+  useEffect(() => {
+    if (!active) {
+      setReduction(0);
+      return;
+    }
+
+    let raf = 0;
+    let lastUpdate = 0;
+    const loop = (now: number) => {
+      if (now - lastUpdate >= 100) {
+        const next = audioEngine.getSidechainReduction(trackIndex);
+        setReduction((previous) =>
+          Math.abs(previous - next) < 0.02 && (next !== 0 || previous === 0)
+            ? previous
+            : next
+        );
+        lastUpdate = now;
+      }
+      raf = requestAnimationFrame(loop);
+    };
+
+    raf = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(raf);
+  }, [active, trackIndex]);
+
+  return (
+    <>
+      <div className="flex justify-between text-[10px] font-mono text-[#9AA1B2]">
+        <span>Sidechain Ducking</span>
+        <span className="text-[#3DD6C6] tabular-nums">-{Math.round(reduction * 18)} dB</span>
+      </div>
+      <div className="h-2 bg-[#0A0C10] rounded-xs border border-[#262A36] overflow-hidden">
+        <div
+          className="h-full bg-[#3DD6C6] transition-all duration-75"
+          style={{ width: `${Math.min(100, reduction * 115)}%` }}
+        />
+      </div>
+    </>
+  );
+});
+
 function freqToNorm(f: number): number {
   return Math.log(f / EQ_MIN_F) / Math.log(EQ_MAX_F / EQ_MIN_F);
 }
@@ -203,7 +251,6 @@ export const Mixer: React.FC<MixerProps> = ({ store }) => {
   const [addFxOpen, setAddFxOpen] = useState(false);
   const [expandedSlotId, setExpandedSlotId] = useState<number | null>(null);
   const [dragOverInsert, setDragOverInsert] = useState<number | null>(null);
-  const [scReduction, setScReduction] = useState(0);
   const addFxMenuRef = useRef<HTMLDivElement | null>(null);
 
   const selectedTrack =
@@ -224,20 +271,6 @@ export const Mixer: React.FC<MixerProps> = ({ store }) => {
     document.addEventListener('pointerdown', onDocDown);
     return () => document.removeEventListener('pointerdown', onDocDown);
   }, [addFxOpen]);
-
-  useEffect(() => {
-    if (!isPlaying) {
-      setScReduction(0);
-      return;
-    }
-    let raf = 0;
-    const loop = () => {
-      setScReduction(audioEngine.getSidechainReduction(selectedMixerTrack));
-      raf = requestAnimationFrame(loop);
-    };
-    raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
-  }, [isPlaying, selectedMixerTrack]);
 
   if (!selectedTrack) return null;
 
@@ -734,18 +767,10 @@ export const Mixer: React.FC<MixerProps> = ({ store }) => {
                             </div>
                             {(slot.params[5] ?? 0) > 0 && (
                               <div className="space-y-0.5">
-                                <div className="flex justify-between text-[10px] font-mono text-[#9AA1B2]">
-                                  <span>Sidechain Ducking</span>
-                                  <span className="text-[#3DD6C6] tabular-nums">
-                                    -{Math.round(scReduction * 18)} dB
-                                  </span>
-                                </div>
-                                <div className="h-2 bg-[#0A0C10] rounded-xs border border-[#262A36] overflow-hidden">
-                                  <div
-                                    className="h-full bg-[#3DD6C6] transition-all duration-75"
-                                    style={{ width: `${Math.min(100, scReduction * 115)}%` }}
-                                  />
-                                </div>
+                                <SidechainReductionReadout
+                                  active={isPlaying}
+                                  trackIndex={selectedMixerTrack}
+                                />
                               </div>
                             )}
                           </div>

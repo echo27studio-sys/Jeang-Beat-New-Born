@@ -16,7 +16,7 @@ export default function App() {
   const { activeView, browserOpen, performPadsOpen, toast } = store;
 
   return (
-    <div className="h-[100dvh] w-screen flex flex-col bg-[#0F1115] text-[#E8EAF0] overflow-hidden">
+    <div className="h-[100dvh] w-screen flex flex-col bg-[#0F1115] text-[#E8EAF0] overflow-hidden pt-safe">
       {/* Persistent Adaptive Transport Bar */}
       <TransportBar store={store} />
 

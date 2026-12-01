@@ -639,6 +639,12 @@ export function normalizeProject(parsed: any): Project {
       category: s.category ?? 'Uploaded',
       packName: typeof s.packName === 'string' ? s.packName : undefined,
       folderPath: typeof s.folderPath === 'string' ? s.folderPath : undefined,
+      sourceInstrumentKey:
+        typeof s.sourceInstrumentKey === 'string' &&
+        s.sourceInstrumentKey.startsWith('builtin-drum-v1:') &&
+        s.sourceInstrumentKey.length <= 160
+          ? s.sourceInstrumentKey
+          : undefined,
       bpm: Number.isFinite(Number(s.bpm)) ? Number(s.bpm) : undefined,
       key: typeof s.key === 'string' ? s.key : undefined,
     });
