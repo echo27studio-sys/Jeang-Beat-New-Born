@@ -436,6 +436,10 @@ export function normalizeProject(parsed: any): Project {
     .filter((c: any) => c && typeof c === 'object')
     .map((c: any, idx: number) => {
       const instrument = normalizeInstrument(c.instrument);
+      const channelSwing =
+        c.swing === undefined || c.swing === null || c.swing === ''
+          ? undefined
+          : finiteNum(c.swing, 0, 0, 0.75);
       return {
         id: Math.round(finiteNum(c.id, idx + 1, 1)),
         name: typeof c.name === 'string' && c.name.trim() ? c.name : `Channel ${idx + 1}`,
@@ -446,6 +450,7 @@ export function normalizeProject(parsed: any): Project {
         solo: Boolean(c.solo),
         color: Math.round(finiteNum(c.color, idx % 8, 0, 32)),
         mixerTrack: Math.round(finiteNum(c.mixerTrack, Math.min(MIXER_INSERTS, idx + 1), 0, MIXER_INSERTS)),
+        ...(channelSwing !== undefined ? { swing: channelSwing } : {}),
       };
     });
 

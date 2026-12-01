@@ -34,6 +34,8 @@ interface ScheduledEvent {
 interface ActiveAudioClipHandle {
   src: AudioBufferSourceNode;
   gain: GainNode;
+  clipId: number;
+  endsAt: number;
 }
 
 export interface MissingRenderSample {
@@ -49,6 +51,8 @@ export interface AudioEngineFactoryOptions {
     length: number,
     sampleRate: number
   ) => OfflineAudioContext;
+  setInterval?: typeof globalThis.setInterval;
+  clearInterval?: typeof globalThis.clearInterval;
 }
 
 export class JeangBeatAudioEngine {
@@ -65,7 +69,8 @@ export class JeangBeatAudioEngine {
   private metronomeEnabled = false;
   private currentTick = 0;
   private nextTickTime = 0;
-  private timerId: ReturnType<typeof setInterval> | null = null;
+  private timerId: ReturnType<typeof globalThis.setInterval> | null = null;
+  private schedulerGeneration = 0;
 
   // Complete active voice registry + mono/choke tracking + Playlist audio clip sources
   private activeVoices = new Set<ActiveVoiceHandle>();
@@ -85,10 +90,14 @@ export class JeangBeatAudioEngine {
     length: number,
     sampleRate: number
   ) => OfflineAudioContext;
+  private readonly setIntervalFn: typeof globalThis.setInterval;
+  private readonly clearIntervalFn: typeof globalThis.clearInterval;
 
   constructor(options?: AudioEngineFactoryOptions) {
     this.createAudioContextFn = options?.createAudioContext;
     this.createOfflineAudioContextFn = options?.createOfflineAudioContext;
+    this.setIntervalFn = options?.setInterval ?? globalThis.setInterval.bind(globalThis);
+    this.clearIntervalFn = options?.clearInterval ?? globalThis.clearInterval.bind(globalThis);
   }
 
   private ensureContext(): AudioContext {
@@ -309,7 +318,12 @@ export class JeangBeatAudioEngine {
     gain.connect(destNode);
 
     if (liveMode) {
-      const handle: ActiveAudioClipHandle = { src, gain };
+      const handle: ActiveAudioClipHandle = {
+        src,
+        gain,
+        clipId: clip.id,
+        endsAt: startTime + win.playDurationSec,
+      };
       this.activeAudioClips.add(handle);
       src.onended = () => {
         this.activeAudioClips.delete(handle);
@@ -337,7 +351,8 @@ export class JeangBeatAudioEngine {
     tick: number,
     audioTime: number,
     liveMode: boolean,
-    maxEndTick?: number
+    maxEndTick?: number,
+    skipClipIds?: ReadonlySet<number>
   ): void {
     const anyTrackSolo = project.song.tracks.some((tr) => tr.solo);
 
@@ -348,6 +363,7 @@ export class JeangBeatAudioEngine {
 
       const clipEnd = clip.startTick + clip.lengthTicks;
       if (clip.startTick < tick && clipEnd > tick) {
+        if (skipClipIds?.has(clip.id)) continue;
         this.scheduleAudioClipNode(
           ctx,
           graph,
@@ -405,7 +421,10 @@ export class JeangBeatAudioEngine {
       );
     }
 
-    this.timerId = globalThis.setInterval(() => this.schedulerTick(), 22);
+    const generation = this.schedulerGeneration;
+    this.timerId = this.setIntervalFn(() => {
+      if (generation === this.schedulerGeneration) this.schedulerTick();
+    }, 22);
     this.schedulerTick();
   }
 
@@ -460,8 +479,9 @@ export class JeangBeatAudioEngine {
   }
 
   private stopSchedulerOnly(): void {
+    this.schedulerGeneration += 1;
     if (this.timerId !== null) {
-      globalThis.clearInterval(this.timerId);
+      this.clearIntervalFn(this.timerId);
       this.timerId = null;
     }
   }
@@ -498,9 +518,14 @@ export class JeangBeatAudioEngine {
   /**
    * Audition a channel note live (from Piano Roll keyboard, Perform Pads, or Channel Rack).
    */
-  public triggerChannelLive(channel: Channel, pitch = ROOT_PITCH, velocity = 105): void {
+  public triggerChannelLive(
+    channel: Channel,
+    pitch = ROOT_PITCH,
+    velocity = 105,
+    durationSec = 0.35
+  ): ActiveVoiceHandle | null {
     const ctx = this.ensureContext();
-    if (!this.project) return;
+    if (!this.project) return null;
     if (!this.mixerGraph) this.rebuildMixer(this.project);
 
     try {
@@ -509,7 +534,7 @@ export class JeangBeatAudioEngine {
       const safeChPan = Number.isFinite(channel.pan) ? channel.pan : 0;
       const handle = triggerInstrumentVoice(ctx, dest, channel.instrument, {
         time: ctx.currentTime,
-        durationSec: 0.35,
+        durationSec,
         pitch,
         velocity: (velocity / 127) * safeChVol,
         pan: safeChPan,
@@ -519,8 +544,33 @@ export class JeangBeatAudioEngine {
       this.registerChokeAndVoice(channel, handle, ctx.currentTime, true);
       this.channelActivity.set(channel.id, performance.now());
       this.mixerGraph?.triggerSidechainDuck(channel.mixerTrack, ctx.currentTime, velocity / 127);
+      return handle;
     } catch {
       // Isolate bad channel state so other sounds keep working
+      return null;
+    }
+  }
+
+  /** MIDI-gated instruments sustain until note-off; drums and samples remain one-shots. */
+  public triggerMidiChannelLive(
+    channel: Channel,
+    pitch: number,
+    velocity: number
+  ): ActiveVoiceHandle | null {
+    const sustained = channel.instrument.type === 'synth' || channel.instrument.type === 'bass808';
+    const handle = this.triggerChannelLive(channel, pitch, velocity, sustained ? 600 : 0.35);
+    return sustained ? handle : null;
+  }
+
+  public releaseLiveChannelNote(handle: ActiveVoiceHandle): void {
+    const now = this.ctx?.currentTime ?? 0;
+    handle.stop(now, false);
+    this.activeVoices.delete(handle);
+    for (const [channelId, voice] of this.channelVoices) {
+      if (voice === handle) this.channelVoices.delete(channelId);
+    }
+    for (const [groupId, voice] of this.chokeVoices) {
+      if (voice === handle) this.chokeVoices.delete(groupId);
     }
   }
 
@@ -566,6 +616,66 @@ export class JeangBeatAudioEngine {
     return { start: 0, end: songLengthTicks(project.song) };
   }
 
+  private advanceSchedulerCursor(
+    sliceCount: number,
+    range: { start: number; end: number },
+    tickQuantum: number
+  ): number {
+    let tick = this.currentTick;
+    let remainingSlices = Math.max(0, Math.floor(sliceCount));
+    if (tick >= range.end) tick = range.start;
+
+    const slicesUntilWrap = Math.max(1, Math.ceil((range.end - tick) / tickQuantum));
+    if (remainingSlices < slicesUntilWrap) return tick + remainingSlices * tickQuantum;
+    remainingSlices -= slicesUntilWrap;
+
+    // Preserve the existing loop behavior: each wrap returns exactly to range.start.
+    const slicesPerLoop = Math.max(1, Math.ceil((range.end - range.start) / tickQuantum));
+    return range.start + (remainingSlices % slicesPerLoop) * tickQuantum;
+  }
+
+  private recoverStaleScheduler(
+    range: { start: number; end: number },
+    secPerTick: number,
+    tickQuantum: number
+  ): void {
+    const ctx = this.ctx;
+    const project = this.project;
+    if (!ctx || !project) return;
+
+    // Keep a small scheduling lead after background throttling; never burst expired onsets.
+    const safeStartTime = ctx.currentTime + 0.008;
+    if (this.nextTickTime >= safeStartTime) return;
+
+    const sliceDuration = tickQuantum * secPerTick;
+    const skippedSlices = Math.max(
+      1,
+      Math.ceil((safeStartTime - this.nextTickTime) / sliceDuration)
+    );
+    this.currentTick = this.advanceSchedulerCursor(skippedSlices, range, tickQuantum);
+    this.nextTickTime += skippedSlices * sliceDuration;
+    this.anchorTick = this.currentTick;
+    this.anchorAudioTime = this.nextTickTime;
+
+    if (this.playMode === 'SONG' && this.mixerGraph) {
+      const activeClipIds = new Set(
+        Array.from(this.activeAudioClips)
+          .filter((clip) => clip.endsAt > ctx.currentTime)
+          .map((clip) => clip.clipId)
+      );
+      this.scheduleMidClipAudioAt(
+        ctx,
+        this.mixerGraph,
+        project,
+        this.currentTick,
+        this.nextTickTime,
+        true,
+        range.end,
+        activeClipIds
+      );
+    }
+  }
+
   private schedulerTick(): void {
     if (!this.isPlaying || !this.ctx || !this.project) return;
 
@@ -575,6 +685,7 @@ export class JeangBeatAudioEngine {
 
     // Step in 6-tick sub-divisions (1/64th note / 1/16 triplet compatible)
     const tickQuantum = 6;
+    this.recoverStaleScheduler(range, secPerTick, tickQuantum);
 
     while (this.nextTickTime < this.ctx.currentTime + lookaheadSec) {
       const sliceStart = this.currentTick;
@@ -782,7 +893,7 @@ export class JeangBeatAudioEngine {
       const swingOffsetTicks = computePatternSwingOffsetTicks(
         ev.note.startTick,
         ev.patternStepTicks,
-        project.swing
+        ch.swing ?? project.swing
       );
 
       const noteTime = sliceAudioTime + (ev.tick - sliceStart + swingOffsetTicks) * secPerTick;

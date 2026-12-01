@@ -155,6 +155,7 @@ export interface Channel {
   solo: boolean;
   color: number; // index into JB_COLORS.channels
   mixerTrack: number; // 0 = Master, 1..24 = Insert
+  swing?: number; // 0..0.75; undefined inherits Project.swing
 }
 
 export interface Note {

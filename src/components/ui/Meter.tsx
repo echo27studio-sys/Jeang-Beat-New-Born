@@ -5,14 +5,18 @@ interface StereoMeterProps {
   trackIndex: number;
   height?: number;
   width?: number;
+  ariaLabel?: string;
 }
 
 export const StereoMeter: React.FC<StereoMeterProps> = ({
   trackIndex,
   height = 128,
   width = 14,
+  ariaLabel = 'Stereo channel level meter',
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const leftMeterRef = useRef<HTMLSpanElement | null>(null);
+  const rightMeterRef = useRef<HTMLSpanElement | null>(null);
   const peakHoldRef = useRef({ l: 0, r: 0 });
 
   useEffect(() => {
@@ -22,10 +26,22 @@ export const StereoMeter: React.FC<StereoMeterProps> = ({
     if (!ctx) return;
 
     let rafId = 0;
+    let lastAccessibleUpdate = 0;
     const draw = () => {
       const { left, right } = audioEngine.getTrackMeter(trackIndex);
       const lNorm = Math.min(1, Math.pow(left, 0.65));
       const rNorm = Math.min(1, Math.pow(right, 0.65));
+
+      const now = performance.now();
+      if (now - lastAccessibleUpdate >= 500) {
+        const leftPercent = Math.round(lNorm * 100);
+        const rightPercent = Math.round(rNorm * 100);
+        leftMeterRef.current?.setAttribute('aria-valuenow', String(leftPercent));
+        leftMeterRef.current?.setAttribute('aria-valuetext', `Left channel ${leftPercent}%`);
+        rightMeterRef.current?.setAttribute('aria-valuenow', String(rightPercent));
+        rightMeterRef.current?.setAttribute('aria-valuetext', `Right channel ${rightPercent}%`);
+        lastAccessibleUpdate = now;
+      }
 
       peakHoldRef.current.l = Math.max(lNorm, peakHoldRef.current.l * 0.96);
       peakHoldRef.current.r = Math.max(rNorm, peakHoldRef.current.r * 0.96);
@@ -80,10 +96,33 @@ export const StereoMeter: React.FC<StereoMeterProps> = ({
   }, [height, trackIndex, width]);
 
   return (
-    <canvas
-      ref={canvasRef}
-      style={{ width, height }}
-      className="rounded-sm border border-[#2E3342]/80 bg-[#0F1115] shrink-0"
-    />
+    <>
+      <canvas
+        ref={canvasRef}
+        aria-hidden="true"
+        style={{ width, height }}
+        className="rounded-sm border border-[#2E3342]/80 bg-[#0F1115] shrink-0"
+      />
+      <span
+        className="sr-only"
+        role="meter"
+        aria-label={`${ariaLabel}, left channel`}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={0}
+        aria-valuetext="Left channel 0%"
+        ref={leftMeterRef}
+      />
+      <span
+        className="sr-only"
+        role="meter"
+        aria-label={`${ariaLabel}, right channel`}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={0}
+        aria-valuetext="Right channel 0%"
+        ref={rightMeterRef}
+      />
+    </>
   );
 };

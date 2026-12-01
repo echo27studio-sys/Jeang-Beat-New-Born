@@ -317,11 +317,39 @@ class MockOfflineAudioContext extends MockBaseAudioContext {
   }
 }
 
+class FakeIntervalScheduler {
+  private nextId = 1;
+  private callbacks = new Map<number, () => void>();
+
+  public setInterval = ((callback: TimerHandler) => {
+    const id = this.nextId++;
+    this.callbacks.set(id, typeof callback === 'function' ? () => callback() : () => undefined);
+    return id as unknown as ReturnType<typeof globalThis.setInterval>;
+  }) as unknown as typeof globalThis.setInterval;
+
+  public clearInterval = ((id: ReturnType<typeof globalThis.setInterval>) => {
+    this.callbacks.delete(Number(id));
+  }) as unknown as typeof globalThis.clearInterval;
+
+  fire(): void {
+    Array.from(this.callbacks.values()).forEach((callback) => callback());
+  }
+
+  get activeCallback(): (() => void) | undefined {
+    return this.callbacks.values().next().value;
+  }
+}
+
 function createAudioBuffer(durationSec: number, sampleRate = 44100): AudioBuffer {
   return new MockAudioBuffer(2, Math.round(durationSec * sampleRate), sampleRate) as unknown as AudioBuffer;
 }
 
-function makeEngineWithMocks() {
+function makeEngineWithMocks(
+  timers: {
+    setInterval?: typeof globalThis.setInterval;
+    clearInterval?: typeof globalThis.clearInterval;
+  } = {}
+) {
   const liveCtx = new MockBaseAudioContext(44100);
   const offlineContexts: MockOfflineAudioContext[] = [];
   const engine = new JeangBeatAudioEngine({
@@ -331,6 +359,7 @@ function makeEngineWithMocks() {
       offlineContexts.push(off);
       return off as unknown as OfflineAudioContext;
     },
+    ...timers,
   });
   return { engine, liveCtx, offlineContexts };
 }
@@ -444,6 +473,172 @@ test('Swing offset follows each pattern grid, including 12/8 triplet steps', () 
   assert.equal(computePatternSwingOffsetTicks(0, 32, 0.6), 0);
   assert.equal(computePatternSwingOffsetTicks(16, 32, 0.6), 0);
   assert.equal(computePatternSwingOffsetTicks(32, 32, 0), 0);
+});
+
+test('Per-channel swing inherits project swing, honors explicit zero, and round-trips through the codec', () => {
+  const note = {
+    id: 'swing-note',
+    startTick: 24,
+    durationTicks: 24,
+    pitch: 60,
+    velocity: 100,
+    pan: 0,
+    finePitch: 0,
+  };
+  const scheduledOnset = (override: number | undefined) => {
+    const timers = new FakeIntervalScheduler();
+    const { engine, liveCtx } = makeEngineWithMocks({
+      setInterval: timers.setInterval,
+      clearInterval: timers.clearInterval,
+    });
+    const project = makeMinimalProject();
+    project.swing = 0.6;
+    const channel = project.channels[0];
+    if (override === undefined) delete channel.swing;
+    else channel.swing = override;
+    const pattern = project.patterns[0];
+    pattern.notes = { [channel.id]: [note] };
+    engine.syncProject(project, true);
+    engine.start();
+    liveCtx.currentTime = 0.07;
+    timers.fire();
+    const onset = liveCtx.oscillators
+      .map((oscillator) => oscillator.startedAt)
+      .find((time) => time !== null && time > 0.12);
+    engine.stop();
+    return onset;
+  };
+
+  const inheritedOnset = scheduledOnset(undefined);
+  const overriddenOnset = scheduledOnset(0.2);
+  const zeroOnset = scheduledOnset(0);
+  const secPerTick = 60 / 120 / TICKS_PER_BEAT;
+  assert.ok(inheritedOnset !== undefined && inheritedOnset !== null);
+  assert.ok(overriddenOnset !== undefined && overriddenOnset !== null);
+  assert.ok(zeroOnset !== undefined && zeroOnset !== null);
+  assert.ok(Math.abs(inheritedOnset - (0.03 + (24 + 7.2) * secPerTick)) < 1e-6);
+  assert.ok(Math.abs(overriddenOnset - (0.03 + (24 + 2.4) * secPerTick)) < 1e-6);
+  assert.ok(Math.abs(zeroOnset - (0.03 + 24 * secPerTick)) < 1e-6);
+
+  const project = makeMinimalProject();
+  project.channels[0].swing = 0;
+  project.channels[1].swing = 0.37;
+  const decoded = parseJbeatString(serializeJbeatWithSamples(project, {})).project;
+  assert.equal(decoded.channels[0].swing, 0);
+  assert.equal(decoded.channels[1].swing, 0.37);
+
+  const legacy = parseJbeatString(
+    JSON.stringify({
+      channels: project.channels.map(({ swing: _swing, ...channel }) => channel),
+      patterns: project.patterns,
+    })
+  ).project;
+  assert.equal(legacy.channels[0].swing, undefined);
+});
+
+test('Scheduler skips stale onsets, re-anchors across loops, ignores canceled wakes, and resumes missed SONG audio at source offset', () => {
+  const timers = new FakeIntervalScheduler();
+  const { engine, liveCtx } = makeEngineWithMocks({
+    setInterval: timers.setInterval,
+    clearInterval: timers.clearInterval,
+  });
+  const project = makeMinimalProject();
+  const pattern = project.patterns[0];
+  pattern.notes = {
+    1: [
+      {
+        id: 'late-note',
+        startTick: 240,
+        durationTicks: 24,
+        pitch: 60,
+        velocity: 105,
+        pan: 0,
+        finePitch: 0,
+      },
+    ],
+  };
+  engine.syncProject(project, true);
+  engine.start();
+  const initialOscillatorCount = liveCtx.oscillators.length;
+  liveCtx.currentTime = 1.25;
+  timers.fire();
+  const recoveredOscillators = liveCtx.oscillators.slice(initialOscillatorCount);
+  assert.ok(recoveredOscillators.some((oscillator) => oscillator.startedAt !== null));
+  assert.ok(
+    recoveredOscillators.every(
+      (oscillator) => oscillator.startedAt !== null && oscillator.startedAt >= liveCtx.currentTime
+    ),
+    'recovery must not schedule expired notes into the past'
+  );
+  const staleCallback = timers.activeCallback;
+  engine.stop();
+  const stoppedOscillatorCount = liveCtx.oscillators.length;
+  liveCtx.currentTime = 3;
+  staleCallback?.();
+  assert.equal(liveCtx.oscillators.length, stoppedOscillatorCount);
+
+  const loopTimers = new FakeIntervalScheduler();
+  const loopHarness = makeEngineWithMocks({
+    setInterval: loopTimers.setInterval,
+    clearInterval: loopTimers.clearInterval,
+  });
+  const loopProject = makeMinimalProject();
+  loopProject.song.clips = [];
+  loopProject.song.loopStart = 96;
+  loopProject.song.loopEnd = 192;
+  loopHarness.engine.syncProject(loopProject, true);
+  loopHarness.engine.setPlayMode('SONG');
+  loopHarness.engine.start(96);
+  loopHarness.liveCtx.currentTime = 3600;
+  loopTimers.fire();
+  assert.ok(loopHarness.engine.getCurrentTick() >= 96);
+  assert.ok(loopHarness.engine.getCurrentTick() < 192);
+  loopHarness.engine.stop();
+
+  const songTimers = new FakeIntervalScheduler();
+  const songHarness = makeEngineWithMocks({
+    setInterval: songTimers.setInterval,
+    clearInterval: songTimers.clearInterval,
+  });
+  const songProject = makeMinimalProject();
+  songProject.song.clips = [
+    {
+      type: 'audio',
+      id: 701,
+      trackId: 1,
+      startTick: 0,
+      lengthTicks: 384,
+      sampleId: 'smp_recovery',
+      name: 'Already scheduled clip',
+      gain: 1,
+      color: 0,
+      muted: false,
+    },
+    {
+      type: 'audio',
+      id: 702,
+      trackId: 1,
+      startTick: 96,
+      lengthTicks: 384,
+      sampleId: 'smp_recovery',
+      name: 'Missed onset clip',
+      gain: 1,
+      color: 1,
+      muted: false,
+    },
+  ];
+  songHarness.engine.registerSampleBuffer('smp_recovery', createAudioBuffer(8));
+  songHarness.engine.syncProject(songProject, true);
+  songHarness.engine.setPlayMode('SONG');
+  songHarness.engine.start(0);
+  assert.equal(songHarness.liveCtx.bufferSources.length, 1);
+  songHarness.liveCtx.currentTime = 1.25;
+  songTimers.fire();
+  assert.equal(songHarness.liveCtx.bufferSources.length, 2);
+  const resumedClipStart = songHarness.liveCtx.bufferSources[1].startCalls[0];
+  assert.ok(resumedClipStart.when >= songHarness.liveCtx.currentTime);
+  assert.ok((resumedClipStart.offset ?? 0) > 0.5);
+  songHarness.engine.stop();
 });
 
 test('Audio clip fade envelope starts and ends at zero and handles overlapping fades safely', () => {
