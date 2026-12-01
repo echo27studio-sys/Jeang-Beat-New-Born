@@ -14,7 +14,12 @@ import {
   patternLengthTicks,
   songLengthTicks,
 } from '../model/types';
-import { computeAudioClipWindow, resolveAudioClipMixerTrack } from '../model/operations';
+import {
+  computeAudioClipEnvelopePoints,
+  computeAudioClipWindow,
+  computePatternSwingOffsetTicks,
+  resolveAudioClipMixerTrack,
+} from '../model/operations';
 import { ActiveVoiceHandle, triggerInstrumentVoice } from './drumSynth';
 import { MixerGraphHandle, buildMixerGraph, mixerTopologySignature } from './mixerGraph';
 import { encodeAudioBufferToWav } from '../model/sampleDb';
@@ -23,6 +28,7 @@ interface ScheduledEvent {
   tick: number;
   channelId: number;
   note: Note;
+  patternStepTicks: number;
 }
 
 interface ActiveAudioClipHandle {
@@ -279,7 +285,25 @@ export class JeangBeatAudioEngine {
 
     const gain = ctx.createGain();
     const safeGain = Number.isFinite(clip.gain) ? Math.max(0, Math.min(2, clip.gain)) : 0.9;
-    gain.gain.setValueAtTime(safeGain, startTime);
+    const secPerTick = 60 / project.tempo / TICKS_PER_BEAT;
+    const totalClipDurationSec = clip.lengthTicks * secPerTick;
+    const baseOffsetSec = Number.isFinite(effectiveClip.sourceOffsetSec)
+      ? Math.max(0, effectiveClip.sourceOffsetSec ?? 0)
+      : 0;
+    const elapsedClipSec = Math.max(0, win.offsetSec - baseOffsetSec);
+    const envelopePoints = computeAudioClipEnvelopePoints(
+      effectiveClip,
+      elapsedClipSec,
+      win.playDurationSec,
+      totalClipDurationSec
+    );
+    gain.gain.setValueAtTime(safeGain * (envelopePoints[0]?.value ?? 1), startTime);
+    for (const point of envelopePoints.slice(1)) {
+      gain.gain.linearRampToValueAtTime(
+        safeGain * point.value,
+        startTime + point.elapsedSec - elapsedClipSec
+      );
+    }
 
     src.connect(gain);
     gain.connect(destNode);
@@ -754,10 +778,12 @@ export class JeangBeatAudioEngine {
       const ch = project.channels.find((c) => c.id === ev.channelId);
       if (!ch || ch.muted || (anyChSolo && !ch.solo)) continue;
 
-      // Apply musical 16th-note swing to odd steps
-      const stepPos = (ev.note.startTick / TICKS_PER_STEP) % 2;
-      const swingOffsetTicks =
-        Math.abs(stepPos - 1) < 0.05 ? project.swing * (TICKS_PER_STEP * 0.5) : 0;
+      // Apply swing to odd steps on this pattern's selected subdivision grid.
+      const swingOffsetTicks = computePatternSwingOffsetTicks(
+        ev.note.startTick,
+        ev.patternStepTicks,
+        project.swing
+      );
 
       const noteTime = sliceAudioTime + (ev.tick - sliceStart + swingOffsetTicks) * secPerTick;
       const durSec = Math.max(0.03, ev.note.durationTicks * secPerTick);
@@ -814,7 +840,7 @@ export class JeangBeatAudioEngine {
       for (const note of list) {
         const absTick = originTick + note.startTick;
         if (absTick >= winStart && absTick < winEnd) {
-          out.push({ tick: absTick, channelId, note });
+          out.push({ tick: absTick, channelId, note, patternStepTicks: pattern.stepTicks });
         }
       }
     }

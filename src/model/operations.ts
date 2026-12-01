@@ -32,6 +32,26 @@ export function floorTick(tick: number, grid: number): number {
   return Math.max(0, Math.floor(tick / grid) * grid);
 }
 
+export function computePatternSwingOffsetTicks(
+  noteStartTick: number,
+  patternStepTicks: number,
+  swing: number
+): number {
+  if (
+    !Number.isFinite(noteStartTick) ||
+    !Number.isFinite(patternStepTicks) ||
+    patternStepTicks <= 0
+  ) {
+    return 0;
+  }
+  const stepIndex = Math.round(noteStartTick / patternStepTicks);
+  if (Math.abs(noteStartTick - stepIndex * patternStepTicks) > 0.5 || stepIndex % 2 === 0) {
+    return 0;
+  }
+  const safeSwing = Number.isFinite(swing) ? Math.max(0, Math.min(0.75, swing)) : 0;
+  return safeSwing * patternStepTicks * 0.5;
+}
+
 /**
  * Bjorklund Euclidean rhythm generator: evenly distributes `hits` across `steps`.
  */
@@ -469,6 +489,67 @@ export interface AudioClipPlaybackWindow {
   startDelaySec: number;
 }
 
+export interface AudioClipEnvelopePoint {
+  elapsedSec: number;
+  value: number;
+}
+
+export function audioClipEnvelopeValue(
+  clip: AudioClip,
+  elapsedSec: number,
+  totalDurationSec: number
+): number {
+  if (!Number.isFinite(totalDurationSec) || totalDurationSec <= 0) return 1;
+  const total = totalDurationSec;
+  const elapsed = Math.max(0, Math.min(total, Number.isFinite(elapsedSec) ? elapsedSec : 0));
+  const fadeIn = Number.isFinite(clip.fadeInSec)
+    ? Math.max(0, Math.min(total, clip.fadeInSec ?? 0))
+    : 0;
+  const fadeOut = Number.isFinite(clip.fadeOutSec)
+    ? Math.max(0, Math.min(total, clip.fadeOutSec ?? 0))
+    : 0;
+  const inValue = fadeIn > 0 ? Math.min(1, elapsed / fadeIn) : 1;
+  const outValue = fadeOut > 0 ? Math.min(1, (total - elapsed) / fadeOut) : 1;
+  return Math.max(0, Math.min(1, inValue, outValue));
+}
+
+export function computeAudioClipEnvelopePoints(
+  clip: AudioClip,
+  fromElapsedSec: number,
+  segmentDurationSec: number,
+  totalDurationSec: number
+): AudioClipEnvelopePoint[] {
+  if (!Number.isFinite(totalDurationSec) || totalDurationSec <= 0) {
+    return [{ elapsedSec: 0, value: 1 }];
+  }
+  const total = totalDurationSec;
+  const start = Math.max(0, Math.min(total, Number.isFinite(fromElapsedSec) ? fromElapsedSec : 0));
+  const safeSegmentDuration = Number.isFinite(segmentDurationSec)
+    ? Math.max(0, segmentDurationSec)
+    : 0;
+  const end = Math.max(start, Math.min(total, start + safeSegmentDuration));
+  const fadeIn = Number.isFinite(clip.fadeInSec)
+    ? Math.max(0, Math.min(total, clip.fadeInSec ?? 0))
+    : 0;
+  const fadeOut = Number.isFinite(clip.fadeOutSec)
+    ? Math.max(0, Math.min(total, clip.fadeOutSec ?? 0))
+    : 0;
+  if (fadeIn === 0 && fadeOut === 0) {
+    return [{ elapsedSec: start, value: 1 }];
+  }
+  const times = new Set<number>([start, end]);
+  for (const point of [fadeIn, total - fadeOut]) {
+    if (point > start && point < end) times.add(point);
+  }
+  if (fadeIn > 0 && fadeOut > 0 && fadeIn + fadeOut > total) {
+    const crossover = (total * fadeIn) / (fadeIn + fadeOut);
+    if (crossover > start && crossover < end) times.add(crossover);
+  }
+  return Array.from(times)
+    .sort((a, b) => a - b)
+    .map((elapsedSec) => ({ elapsedSec, value: audioClipEnvelopeValue(clip, elapsedSec, total) }));
+}
+
 /**
  * Shared playback-window calculation for Playlist AudioClips used identically by
  * live clip triggering, mid-clip seek/resume, and offline WAV loop rendering.
@@ -539,6 +620,7 @@ export function sliceClipAtTick(
     const left: AudioClip = {
       ...clip,
       lengthTicks: relTicks,
+      fadeOutSec: undefined,
     };
     const right: AudioClip = {
       ...clip,
@@ -546,6 +628,7 @@ export function sliceClipAtTick(
       startTick: clip.startTick + relTicks,
       lengthTicks: clip.lengthTicks - relTicks,
       sourceOffsetSec: Number(rightOffsetSec.toFixed(6)),
+      fadeInSec: undefined,
     };
     return [left, right];
   }
@@ -612,4 +695,3 @@ export function sliceAudioPeaksForClip(
   const endIdx = Math.max(startIdx + 1, Math.min(peaks.length, Math.ceil(endFrac * peaks.length)));
   return peaks.slice(startIdx, endIdx);
 }
-

@@ -867,7 +867,7 @@ export const Playlist: React.FC<PlaylistProps> = ({ store }) => {
             )}
 
             {selectedClip && selectedClip.type === 'audio' && (
-              <div className="flex items-center gap-1 bg-[#14171D] border border-[#2E3342] rounded px-1.5 h-8 md:h-7 shrink-0">
+              <div className="flex items-center gap-2 bg-[#14171D] border border-[#2E3342] rounded px-2 py-1 min-h-8 shrink-0">
                 <span className="text-[10px] font-mono text-[#9AA1B2] uppercase">Mix</span>
                 <select
                   aria-label="Selected audio clip mixer insert"
@@ -892,6 +892,48 @@ export const Playlist: React.FC<PlaylistProps> = ({ store }) => {
                     </option>
                   ))}
                 </select>
+                <label className="flex items-center gap-1 text-[10px] text-[#9AA1B2]">
+                  <span>Fade in</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={2}
+                    step={0.01}
+                    aria-label="Audio clip fade in seconds"
+                    value={selectedClip.fadeInSec ?? 0}
+                    onChange={(e) => {
+                      const value = Number(e.target.value);
+                      updateClips((list) => list.map((c) =>
+                        c.id === selectedClip.id && c.type === 'audio' ? { ...c, fadeInSec: value } : c
+                      ), false);
+                    }}
+                    className="w-14 jb-slider"
+                  />
+                  <span className="w-7 text-right font-mono text-[#E8EAF0]">
+                    {(selectedClip.fadeInSec ?? 0).toFixed(1)}s
+                  </span>
+                </label>
+                <label className="flex items-center gap-1 text-[10px] text-[#9AA1B2]">
+                  <span>Fade out</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={2}
+                    step={0.01}
+                    aria-label="Audio clip fade out seconds"
+                    value={selectedClip.fadeOutSec ?? 0}
+                    onChange={(e) => {
+                      const value = Number(e.target.value);
+                      updateClips((list) => list.map((c) =>
+                        c.id === selectedClip.id && c.type === 'audio' ? { ...c, fadeOutSec: value } : c
+                      ), false);
+                    }}
+                    className="w-14 jb-slider"
+                  />
+                  <span className="w-7 text-right font-mono text-[#E8EAF0]">
+                    {(selectedClip.fadeOutSec ?? 0).toFixed(1)}s
+                  </span>
+                </label>
               </div>
             )}
           </div>

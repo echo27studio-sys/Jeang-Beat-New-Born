@@ -284,6 +284,27 @@ export const ChannelRack: React.FC<ChannelRackProps> = ({ store }) => {
       ? project.channels.find((c) => c.id === openMenuChannelId) ?? null
       : null;
 
+  const setVariationSlot = (slot: 'a' | 'b', patternId: number | null) => {
+    commitProject((prev) => ({
+      ...prev,
+      variationPair: {
+        a: prev.variationPair?.a ?? null,
+        b: prev.variationPair?.b ?? null,
+        [slot]: patternId,
+      },
+    }));
+  };
+
+  const activateVariation = (slot: 'a' | 'b') => {
+    const patternId = project.variationPair?.[slot];
+    if (typeof patternId === 'number' && project.patterns.some((p) => p.id === patternId)) {
+      commitProject((prev) => ({ ...prev, currentPatternId: patternId }), false);
+      return;
+    }
+    setVariationSlot(slot, pattern.id);
+    showToast(`Assigned "${pattern.name}" to ${slot.toUpperCase()}`);
+  };
+
   return (
     <div className="flex flex-col h-full bg-[#0F1115] overflow-hidden relative">
       {/* Pattern Workspace Sub-Toolbar (Horizontally Scrollable, Zero Overlap!) */}
@@ -375,6 +396,42 @@ export const ChannelRack: React.FC<ChannelRackProps> = ({ store }) => {
             <span className="font-mono tabular-nums text-[11px] text-[#E8EAF0] w-7">
               {Math.round(project.swing * 100)}%
             </span>
+          </div>
+
+          <div className="flex items-center gap-1 border-l border-[#2E3342] pl-2 shrink-0" title="Assign patterns to A/B slots, then tap A or B to switch instantly">
+            <span className="text-[10px] font-semibold text-[#9AA1B2]">A/B</span>
+            {(['a', 'b'] as const).map((slot) => {
+              const slotPatternId = project.variationPair?.[slot] ?? null;
+              const slotActive = slotPatternId === pattern.id;
+              return (
+                <div key={slot} className="flex items-center gap-0.5">
+                  <button
+                    type="button"
+                    aria-label={`Switch to pattern ${slot.toUpperCase()}`}
+                    title={slotPatternId === null ? `Assign current pattern to ${slot.toUpperCase()}` : `Switch to ${slot.toUpperCase()}`}
+                    onClick={() => activateVariation(slot)}
+                    className={`h-7 w-7 rounded border text-[11px] font-bold ${
+                      slotActive
+                        ? 'bg-[#F2B33D] border-[#F2B33D] text-[#1A1400]'
+                        : 'bg-[#14171D] border-[#2E3342] text-[#E8EAF0] hover:border-[#F2B33D]/60'
+                    }`}
+                  >
+                    {slot.toUpperCase()}
+                  </button>
+                  <select
+                    aria-label={`Assign pattern ${slot.toUpperCase()} slot`}
+                    value={slotPatternId ?? ''}
+                    onChange={(e) => setVariationSlot(slot, e.target.value ? Number(e.target.value) : null)}
+                    className="h-7 w-[72px] bg-[#0F1115] border border-[#2E3342] rounded px-1 text-[10px] text-[#E8EAF0] focus:outline-none focus:border-[#F2B33D]"
+                  >
+                    <option value="">—</option>
+                    {project.patterns.map((pat) => (
+                      <option key={pat.id} value={pat.id}>{pat.name}</option>
+                    ))}
+                  </select>
+                </div>
+              );
+            })}
           </div>
         </div>
 
