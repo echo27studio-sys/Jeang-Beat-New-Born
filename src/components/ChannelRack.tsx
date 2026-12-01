@@ -22,6 +22,7 @@ import {
   defaultInstrumentPitch,
   isMelodicInstrument,
   patternLengthTicks,
+  SWING_PRESETS,
 } from '../model/types';
 import {
   addChannelToProject,
@@ -52,6 +53,7 @@ export const ChannelRack: React.FC<ChannelRackProps> = ({ store }) => {
     setActiveView,
     setSelectedMixerTrack,
     isPlaying,
+    isRecording,
     playMode,
     playheadTick,
     handleDropSoundOnChannelRack,
@@ -64,6 +66,7 @@ export const ChannelRack: React.FC<ChannelRackProps> = ({ store }) => {
     typeof window !== 'undefined' ? window.innerWidth >= 768 : true
   );
   const [graphMode, setGraphMode] = useState<GraphMode>('velocity');
+  const [customSwingOpen, setCustomSwingOpen] = useState(false);
   const [openMenuChannelId, setOpenMenuChannelId] = useState<number | null>(null);
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [dragOverChannelId, setDragOverChannelId] = useState<number | 'root' | null>(null);
@@ -382,19 +385,59 @@ export const ChannelRack: React.FC<ChannelRackProps> = ({ store }) => {
           {/* Swing Control */}
           <div className="flex items-center gap-1.5 text-xs shrink-0">
             <span className="text-[#9AA1B2] whitespace-nowrap">Swing</span>
-            <input
-              type="range"
-              min={0}
-              max={0.75}
-              step={0.01}
-              value={project.swing}
-              onChange={(e) =>
-                commitProject((p) => ({ ...p, swing: Number(e.target.value) }), false)
-              }
-              aria-label="Project swing"
-              className="w-16 md:w-20 jb-slider"
-            />
-            <span className="font-mono tabular-nums text-[11px] text-[#E8EAF0] w-7">
+            <div className="flex items-center gap-0.5">
+              {SWING_PRESETS.map((value) => {
+                const label = value === 0 ? 'Off' : String(Math.round(value * 100));
+                return (
+                <button
+                  key={value}
+                  type="button"
+                  aria-label={`Set swing to ${value === 0 ? 'off' : `${label}%`}`}
+                  aria-pressed={!customSwingOpen && Math.abs(project.swing - value) < 0.001}
+                  onClick={() => {
+                    setCustomSwingOpen(false);
+                    commitProject((p) => ({ ...p, swing: value }), false);
+                  }}
+                  className={`h-6 px-1.5 rounded border text-[10px] font-mono ${
+                    !customSwingOpen && Math.abs(project.swing - value) < 0.001
+                      ? 'bg-[#F2B33D] border-[#F2B33D] text-[#1A1400] font-bold'
+                      : 'bg-[#14171D] border-[#2E3342] text-[#9AA1B2] hover:text-[#E8EAF0]'
+                  }`}
+                >
+                  {label}
+                </button>
+                );
+              })}
+              <button
+                type="button"
+                aria-pressed={customSwingOpen}
+                onClick={() => {
+                  setCustomSwingOpen(true);
+                }}
+                className={`h-6 px-1.5 rounded border text-[10px] font-medium ${
+                  customSwingOpen
+                    ? 'bg-[#222632] border-[#F2B33D] text-[#F2B33D]'
+                    : 'bg-[#14171D] border-[#2E3342] text-[#9AA1B2] hover:text-[#E8EAF0]'
+                }`}
+              >
+                Custom
+              </button>
+            </div>
+            {customSwingOpen && (
+              <input
+                type="range"
+                min={0}
+                max={0.75}
+                step={0.01}
+                value={project.swing}
+                onChange={(e) =>
+                  commitProject((p) => ({ ...p, swing: Number(e.target.value) }), false)
+                }
+                aria-label="Custom project swing"
+                className="w-14 md:w-20 jb-slider"
+              />
+            )}
+            <span className="font-mono tabular-nums text-[10px] text-[#E8EAF0] w-7">
               {Math.round(project.swing * 100)}%
             </span>
           </div>
@@ -587,7 +630,9 @@ export const ChannelRack: React.FC<ChannelRackProps> = ({ store }) => {
                         const payload = parseDropPayload(e);
                         if (payload) handleDropSoundOnChannelRack(payload, ch.id);
                       }}
-                      className={`flex items-center transition-colors ${rowBg}`}
+                      className={`flex items-center transition-colors ${rowBg} ${
+                        isRecording && isSel ? 'ring-2 ring-inset ring-[#E5484D] animate-pulse' : ''
+                      }`}
                     >
                       {/* Sticky Left Channel Rail: Compact 172px on Mobile, Full 324px on Desktop */}
                       <div
@@ -681,7 +726,8 @@ export const ChannelRack: React.FC<ChannelRackProps> = ({ store }) => {
                             e.stopPropagation();
                             setEditingChannelId(ch.id);
                           }}
-                          title="Tap to audition · Open settings via gear icon"
+                          title={`${ch.name} · Tap to audition · Open settings via gear icon`}
+                          aria-label={`${ch.name}. Tap to audition and select; open settings with the gear icon.`}
                           className={`flex-1 min-w-0 h-9 md:h-8 px-1.5 md:px-2 rounded border text-left flex items-center justify-between gap-1 transition-colors ${
                             isSel
                               ? 'bg-[#222632] border-[#F2B33D]/70'

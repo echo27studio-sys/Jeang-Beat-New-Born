@@ -92,6 +92,8 @@ export const DRUM_SOUNDS: {
 
 export type Waveform = 'SAW' | 'SQUARE' | 'TRIANGLE' | 'SINE';
 
+export const SWING_PRESETS = [0, 0.53, 0.57, 0.6] as const;
+
 export type Instrument =
   | {
       type: 'drum';

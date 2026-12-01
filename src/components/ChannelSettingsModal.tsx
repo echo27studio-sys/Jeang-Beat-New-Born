@@ -5,6 +5,7 @@ import {
   DrumSound,
   Instrument,
   JB_COLORS,
+  SWING_PRESETS,
   Waveform,
   channelColor,
   defaultInstrumentPitch,
@@ -232,6 +233,26 @@ export const ChannelSettingsModal: React.FC<ChannelSettingsModalProps> = ({ stor
               >
                 Use project
               </button>
+            </div>
+            <div className="flex items-center gap-1">
+              {SWING_PRESETS.map((value) => {
+                const label = value === 0 ? 'Off' : `${Math.round(value * 100)}%`;
+                return (
+                <button
+                  key={value}
+                  type="button"
+                  aria-label={`Set channel swing to ${value === 0 ? 'off' : label}`}
+                  onClick={() => updateChannel({ swing: value }, true)}
+                  className={`h-7 px-2 rounded border text-[10px] font-mono ${
+                    channel.swing === value
+                      ? 'bg-[#F2B33D] border-[#F2B33D] text-[#1A1400] font-bold'
+                      : 'bg-[#0F1115] border-[#2E3342] text-[#9AA1B2] hover:text-[#E8EAF0]'
+                  }`}
+                >
+                  {label}
+                </button>
+                );
+              })}
             </div>
             <SliderRow
               label="Channel swing"

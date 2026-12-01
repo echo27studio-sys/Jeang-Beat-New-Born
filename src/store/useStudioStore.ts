@@ -49,6 +49,7 @@ import { audioEngine } from '../audio/audioEngine';
 const AUTOSAVE_KEY = 'jeang_beat_3_autosave_v1';
 const FAVORITES_KEY = 'jeang_beat_3_favorites_v1';
 const QUICKSTART_DISMISSED_KEY = 'jeang_beat_3_quickstart_dismissed_v1';
+const METRONOME_VOLUME_KEY = 'jeang_beat_3_metronome_volume_v1';
 const MAX_HISTORY = 50;
 
 export interface BrowserDragPayload {
@@ -138,6 +139,15 @@ export function useStudioStore() {
   const [countInBeat, setCountInBeat] = useState<number | null>(null);
   const [playMode, setPlayModeState] = useState<PlayMode>('PAT');
   const [metronome, setMetronomeState] = useState(false);
+  const [metronomeVolume, setMetronomeVolumeState] = useState(() => {
+    try {
+      const saved = localStorage.getItem(METRONOME_VOLUME_KEY);
+      const parsed = saved === null ? 0.65 : Number(saved);
+      return Number.isFinite(parsed) ? Math.max(0, Math.min(1, parsed)) : 0.65;
+    } catch {
+      return 0.65;
+    }
+  });
   const [playheadTick, setPlayheadTick] = useState(0);
 
   const [browserOpen, setBrowserOpen] = useState(() =>
@@ -235,6 +245,20 @@ export function useStudioStore() {
   useEffect(() => {
     audioEngine.setMetronome(metronome);
   }, [metronome]);
+
+  const setMetronomeVolume = useCallback((volume: number) => {
+    const safe = Number.isFinite(volume) ? Math.max(0, Math.min(1, volume)) : 0.65;
+    setMetronomeVolumeState(safe);
+  }, []);
+
+  useEffect(() => {
+    audioEngine.setMetronomeVolume(metronomeVolume);
+    try {
+      localStorage.setItem(METRONOME_VOLUME_KEY, String(metronomeVolume));
+    } catch {
+      // Audio preference remains available for this session even if storage is unavailable.
+    }
+  }, [metronomeVolume]);
 
   // 60fps Playhead synchronization loop while playing
   useEffect(() => {
@@ -448,8 +472,15 @@ export function useStudioStore() {
   }, [clearCountIn, countInBeat, isPlaying, isRecording, showToast]);
 
   const recordLiveHit = useCallback(
-    (channel: Channel, pitch = ROOT_PITCH, velocity = 108) => {
-      audioEngine.triggerChannelLive(channel, pitch, velocity);
+    (
+      channel: Channel,
+      pitch = ROOT_PITCH,
+      velocity = 108,
+      options: { autoGlide?: boolean; slide?: boolean } = {}
+    ) => {
+      audioEngine.triggerChannelLive(channel, pitch, velocity, 0.35, {
+        autoGlide: options.autoGlide,
+      });
       if (!isRecording || !isPlaying) return;
 
       const proj = projectRef.current;
@@ -472,6 +503,7 @@ export function useStudioStore() {
         velocity,
         pan: 0,
         finePitch: 0,
+        ...(options.slide ? { slide: true } : {}),
       };
       commitProject(
         (p) => updatePatternNotes(p, pat.id, channel.id, [...(getActivePattern(p).notes[channel.id] ?? []), newNote]),
@@ -1439,6 +1471,8 @@ export function useStudioStore() {
     setPlayMode,
     metronome,
     setMetronome: setMetronomeState,
+    metronomeVolume,
+    setMetronomeVolume,
     playheadTick,
     togglePlay,
     pausePlayback,

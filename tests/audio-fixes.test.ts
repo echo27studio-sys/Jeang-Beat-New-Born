@@ -8,6 +8,7 @@ import { execFileSync } from 'node:child_process';
 import {
   AudioClip,
   Project,
+  SWING_PRESETS,
   TICKS_PER_BAR,
   TICKS_PER_BEAT,
 } from '../src/model/types';
@@ -23,6 +24,13 @@ import {
 } from '../src/model/operations';
 import { parseJbeatString, serializeJbeatWithSamples } from '../src/model/jbeatCodec';
 import { JeangBeatAudioEngine } from '../src/audio/audioEngine';
+import { getPadGlideOptions, mapPadVelocityFromY } from '../src/model/padVelocity';
+import {
+  createChannelStemProject,
+  encodeWavBlobToMp3,
+  estimateExportPeakMemoryBytes,
+} from '../src/model/audioExport';
+import { arrayBufferToBase64, blobToBase64Chunks, encodeAudioBufferToWav } from '../src/model/sampleDb';
 
 // ---------------------------------------------------------------------------
 // Lightweight Deterministic Web Audio Mock for Engine & Offline Render Tests
@@ -463,11 +471,166 @@ function makeMinimalProject(): Project {
   };
 }
 
+test('Perform pad velocity maps upper/lower touch zones and supports full velocity', () => {
+  assert.equal(mapPadVelocityFromY(0, 0, 100), 40);
+  assert.equal(mapPadVelocityFromY(20, 0, 100), 40);
+  assert.equal(mapPadVelocityFromY(50, 0, 100), 84);
+  assert.equal(mapPadVelocityFromY(80, 0, 100), 127);
+  assert.equal(mapPadVelocityFromY(100, 0, 100), 127);
+  assert.equal(mapPadVelocityFromY(50, 0, 100, true), 127);
+  assert.equal(mapPadVelocityFromY(50, 0, 0), 84);
+});
+
+test('PerformPads request auto-glide and recorded slide only for 808 channels', () => {
+  assert.deepEqual(getPadGlideOptions('bass808'), { autoGlide: true, slide: true });
+  assert.deepEqual(getPadGlideOptions('synth'), { autoGlide: false, slide: false });
+});
+
+test('808 auto-glide reuses a sustaining pad voice, while non-pad hits retrigger normally', () => {
+  const { engine, liveCtx } = makeEngineWithMocks();
+  const project = makeMinimalProject();
+  const channel = project.channels[0];
+  channel.instrument = {
+    type: 'bass808',
+    decay: 1.1,
+    glide: 0.08,
+    drive: 0.3,
+    punch: 0.4,
+    tune: 0,
+  };
+  engine.syncProject(project, true);
+
+  liveCtx.currentTime = 1;
+  engine.triggerChannelLive(channel, 36, 100, 0.35, { autoGlide: true });
+  const originalOscillatorCount = liveCtx.oscillators.length;
+  liveCtx.currentTime = 1.05;
+  engine.triggerChannelLive(channel, 43, 100, 0.35, { autoGlide: true });
+
+  assert.equal(liveCtx.oscillators.length, originalOscillatorCount, 'a sustaining 808 should glide without spawning a replacement voice');
+  assert.ok(liveCtx.oscillators[0].frequency.events.some((event) => event.op === 'cancelScheduledValues'));
+  assert.equal(engine.getActiveVoiceCount(), 1);
+
+  liveCtx.currentTime = 1.1;
+  engine.triggerChannelLive(channel, 48, 100, 0.35);
+  assert.equal(liveCtx.oscillators.length, originalOscillatorCount + 2, 'ordinary keyboard/live hits should keep the existing retrigger behavior');
+  assert.equal(engine.getActiveVoiceCount(), 1);
+  engine.stop();
+});
+
+test('Metro click layers a short rimshot noise with a 200 Hz thump and respects volume/accent', () => {
+  const { engine, liveCtx } = makeEngineWithMocks();
+  engine.setMetronomeVolume(0.25);
+  engine.playCountInClick(true);
+  assert.equal(liveCtx.oscillators.length, 1);
+  assert.equal(liveCtx.oscillators[0].frequency.events[0].value, 200);
+  assert.equal(liveCtx.bufferSources.length, 1);
+  assert.equal(liveCtx.bufferSources[0].startCalls[0].duration, 0.03);
+  const accentedTone = liveCtx.gains.at(-1)?.gain.events[0].value ?? 0;
+
+  engine.playCountInClick(false);
+  const normalTone = liveCtx.gains.at(-1)?.gain.events[0].value ?? 0;
+  assert.ok(accentedTone > normalTone, 'beat-one accent should be louder than regular beats');
+  assert.equal(accentedTone, 0.0875, 'accent gain should scale with the Metro volume preference');
+
+  engine.setMetronomeVolume(0);
+  const oscillatorCount = liveCtx.oscillators.length;
+  engine.playCountInClick(true);
+  assert.equal(liveCtx.oscillators.length, oscillatorCount, 'zero Metro volume should be silent');
+});
+
+test('Channel stem project isolates one unmuted channel at unity and omits Playlist audio clips', () => {
+  const project = makeMinimalProject();
+  const targetMixerTrack = project.mixer.tracks.find((track) => track.index === 3);
+  const soloMixerTrack = project.mixer.tracks.find((track) => track.index === 4);
+  assert.ok(targetMixerTrack && soloMixerTrack);
+  targetMixerTrack.volume = 0.25;
+  targetMixerTrack.muted = true;
+  soloMixerTrack.solo = true;
+  project.song.clips = [
+    {
+      type: 'audio', id: 77, trackId: 1, startTick: 0, lengthTicks: 384,
+      sampleId: 'smp_loop', name: 'Audio clip', gain: 1, color: 0, muted: false,
+    },
+  ];
+  const stem = createChannelStemProject(project, 1);
+  assert.equal(stem.channels.find((channel) => channel.id === 1)?.volume, 1);
+  assert.equal(stem.channels.find((channel) => channel.id === 1)?.muted, false);
+  assert.equal(stem.channels.find((channel) => channel.id === 2)?.muted, true);
+  assert.equal(stem.mixer.tracks.find((track) => track.index === 3)?.volume, 0.8);
+  assert.equal(stem.mixer.tracks.find((track) => track.index === 3)?.muted, true);
+  assert.equal(stem.mixer.tracks.find((track) => track.index === 4)?.solo, true);
+  assert.equal(stem.song.clips.some((clip) => clip.type === 'audio'), false);
+  assert.equal(project.channels[0].volume, 0.8, 'stem rendering must not mutate the saved project');
+  assert.equal(project.mixer.tracks.find((track) => track.index === 3)?.volume, 0.25, 'stem rendering must not mutate the saved mixer');
+});
+
+test('WAV stem/audio data converts into a non-empty MP3 blob at 320 kbps', async () => {
+  const wav = encodeAudioBufferToWav(createAudioBuffer(0.1), 16, false);
+  const mp3 = await encodeWavBlobToMp3(wav, 320);
+  assert.equal(mp3.type, 'audio/mpeg');
+  assert.ok(mp3.size > 0);
+  const bytes = new Uint8Array(await mp3.arrayBuffer());
+  assert.equal(bytes[0], 0xff, 'MP3 must begin with an MPEG frame sync byte');
+  assert.equal(bytes[1] & 0xe0, 0xe0, 'MP3 must contain an MPEG frame sync word');
+  assert.equal((bytes[1] >> 3) & 0x03, 0x03, '320 kbps encoding must use MPEG-1');
+  assert.equal((bytes[1] >> 1) & 0x03, 0x01, 'output must be Layer III');
+  assert.equal((bytes[2] >> 4) & 0x0f, 0x0e, 'output must advertise a 320 kbps bitrate');
+});
+
+test('Export memory estimate accounts for the offline buffer and multi-stem packaging copies', () => {
+  const mix = estimateExportPeakMemoryBytes(1, 60, 'MP3', 16, 'MIX');
+  const stemPackBytes = 4 * 120 * 44_100 * 2 * (24 / 8);
+  const stems = estimateExportPeakMemoryBytes(4, 120, 'WAV', 24, 'STEMS');
+  assert.ok(mix > 44_100 * 2 * 4 * 60, 'mix estimate must include the offline Float32 buffer');
+  assert.ok(stemPackBytes < 128 * 1024 * 1024, 'the example pack remains below the ZIP size cap');
+  assert.ok(stems > 256 * 1024 * 1024, 'estimate must block JSZip packaging peaks that exceed the memory cap');
+  assert.ok(stems > stemPackBytes * 3, 'estimate must allow for JSZip output chunks, concatenation, and the final Blob');
+  assert.ok(stems > mix, 'multi-stem ZIP and native handoff copies must increase the estimate');
+});
+
+test('Native Base64 chunks concatenate exactly without padding between chunks', async () => {
+  const bytes = Uint8Array.from([0, 1, 2, 3, 4, 5, 250, 251]);
+  const buffer = bytes.buffer as ArrayBuffer;
+  const blob = new Blob([buffer]);
+  const chunks: string[] = [];
+  for await (const chunk of blobToBase64Chunks(blob, 3)) chunks.push(chunk);
+  assert.equal(chunks.join(''), arrayBufferToBase64(buffer));
+
+  const emptyChunks: string[] = [];
+  for await (const chunk of blobToBase64Chunks(new Blob(), 3)) emptyChunks.push(chunk);
+  assert.deepEqual(emptyChunks, ['']);
+});
+
+test('MP3 conversion honors cancellation before allocating encoder buffers', async () => {
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(
+    encodeWavBlobToMp3(new Blob(), 320, controller.signal),
+    (error: Error) => error.name === 'AbortError'
+  );
+});
+
+test('MP3 conversion checks cancellation during longer encoding jobs', async () => {
+  const controller = new AbortController();
+  const wav = encodeAudioBufferToWav(createAudioBuffer(1.2), 16, false);
+  const cancelTimer = setTimeout(() => controller.abort(), 0);
+  try {
+    await assert.rejects(
+      encodeWavBlobToMp3(wav, 320, controller.signal),
+      (error: Error) => error.name === 'AbortError'
+    );
+  } finally {
+    clearTimeout(cancelTimer);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // 1. Playlist Audio Routing Tests
 // ---------------------------------------------------------------------------
 
 test('Swing offset follows each pattern grid, including 12/8 triplet steps', () => {
+  assert.deepEqual(Array.from(SWING_PRESETS), [0, 0.53, 0.57, 0.6]);
+  assert.equal(createEmptyProject('Swing default').swing, 0, 'existing project defaults remain unchanged');
   assert.ok(Math.abs(computePatternSwingOffsetTicks(24, 24, 0.6) - 7.2) < 1e-6);
   assert.ok(Math.abs(computePatternSwingOffsetTicks(32, 32, 0.6) - 9.6) < 1e-6);
   assert.equal(computePatternSwingOffsetTicks(0, 32, 0.6), 0);

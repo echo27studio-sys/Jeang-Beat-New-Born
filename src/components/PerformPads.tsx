@@ -6,6 +6,7 @@ import {
   defaultInstrumentPitch,
   midiToNoteName,
 } from '../model/types';
+import { getPadGlideOptions, mapPadVelocityFromY } from '../model/padVelocity';
 import { StudioStore } from '../store/useStudioStore';
 
 interface PerformPadsProps {
@@ -32,27 +33,39 @@ export const PerformPads: React.FC<PerformPadsProps> = ({ store }) => {
   const [padMode, setPadMode] = useState<'drums' | 'scale'>('drums');
   const [octave, setOctave] = useState(3);
   const [activePadIndex, setActivePadIndex] = useState<number | null>(null);
+  const [fullVelocity, setFullVelocity] = useState(false);
 
   const selectedChannel =
     project.channels.find((c) => c.id === selectedChannelId) ?? project.channels[0];
 
   const scaleIntervals = SCALES[project.scale.scale].intervals;
 
-  const triggerPad = (idx: number) => {
+  const triggerPad = (idx: number, pointerVelocity?: number, useHaptics = false) => {
     setActivePadIndex(idx);
     window.setTimeout(() => {
       setActivePadIndex((curr) => (curr === idx ? null : curr));
     }, 120);
+    if (useHaptics && typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      navigator.vibrate(8);
+    }
 
     if (padMode === 'drums') {
       const ch = project.channels[idx];
       if (!ch) return;
-      recordLiveHit(ch, defaultInstrumentPitch(ch.instrument), 112);
+      const velocity = fullVelocity ? 127 : pointerVelocity ?? 112;
+      recordLiveHit(ch, defaultInstrumentPitch(ch.instrument), velocity, {
+        ...getPadGlideOptions(ch.instrument.type),
+      });
     } else if (selectedChannel) {
       const deg = idx % scaleIntervals.length;
       const octShift = Math.floor(idx / scaleIntervals.length);
       const midi = (octave + 1 + octShift) * 12 + project.scale.root + scaleIntervals[deg];
-      recordLiveHit(selectedChannel, Math.min(96, midi), 106);
+      recordLiveHit(
+        selectedChannel,
+        Math.min(96, midi),
+        fullVelocity ? 127 : pointerVelocity ?? 106,
+        getPadGlideOptions(selectedChannel.instrument.type)
+      );
     }
   };
 
@@ -106,6 +119,19 @@ export const PerformPads: React.FC<PerformPadsProps> = ({ store }) => {
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            aria-pressed={fullVelocity}
+            onClick={() => setFullVelocity((value) => !value)}
+            title="Force every pad hit to MIDI velocity 127"
+            className={`h-7 sm:h-6 px-2 rounded text-[10px] font-semibold whitespace-nowrap border ${
+              fullVelocity
+                ? 'bg-[#F2B33D]/20 border-[#F2B33D] text-[#F2B33D]'
+                : 'bg-[#222632] border-[#2E3342] text-[#9AA1B2]'
+            }`}
+          >
+            Full Vel
+          </button>
           {padMode === 'scale' && (
             <div className="flex items-center gap-1 text-[11px] font-mono text-[#9AA1B2]">
               <button
@@ -179,7 +205,9 @@ export const PerformPads: React.FC<PerformPadsProps> = ({ store }) => {
               disabled={disabled}
               onPointerDown={(e) => {
                 e.preventDefault();
-                triggerPad(idx);
+                const rect = e.currentTarget.getBoundingClientRect();
+                const velocity = mapPadVelocityFromY(e.clientY, rect.top, rect.height, fullVelocity);
+                triggerPad(idx, velocity, e.pointerType !== 'mouse');
               }}
               style={{
                 borderColor: isHit ? '#FFFFFF' : disabled ? '#222632' : `${color}88`,

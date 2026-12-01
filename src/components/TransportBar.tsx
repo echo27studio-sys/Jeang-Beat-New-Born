@@ -66,6 +66,8 @@ export const TransportBar: React.FC<TransportBarProps> = ({ store }) => {
     setPlayMode,
     metronome,
     setMetronome,
+    metronomeVolume,
+    setMetronomeVolume,
     playheadTick,
     togglePlay,
     stopPlayback,
@@ -634,7 +636,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({ store }) => {
           {/* Metronome (xl+ inline; inside mobile/tablet menu otherwise) */}
           <button
             onClick={() => setMetronome(!metronome)}
-            title="Toggle Metronome Click"
+            title="Toggle Metro rimshot click with beat-one accent"
             className={`hidden xl:flex h-8 px-2 rounded-md border text-xs font-medium items-center gap-1 transition-colors whitespace-nowrap shrink-0 ${
               metronome
                 ? 'bg-[#F2B33D]/20 border-[#F2B33D] text-[#F2B33D]'
@@ -642,8 +644,19 @@ export const TransportBar: React.FC<TransportBarProps> = ({ store }) => {
             }`}
           >
             <Volume2 className="w-3.5 h-3.5" />
-            <span className="hidden 2xl:inline">Click</span>
+            <span className="hidden 2xl:inline">Metro</span>
           </button>
+          <input
+            type="range"
+            min={0}
+            max={1}
+            step={0.01}
+            value={metronomeVolume}
+            onChange={(e) => setMetronomeVolume(Number(e.target.value))}
+            aria-label="Metro volume"
+            title={`Metro volume ${Math.round(metronomeVolume * 100)}%`}
+            className="hidden 2xl:block w-14 jb-slider"
+          />
 
           {/* Pattern Picker Dropdown (lg+ inline; < lg inside Studio Sheet & Rack header) */}
           <div className="relative hidden lg:block shrink-0">
@@ -1035,7 +1048,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({ store }) => {
                     }`}
                   >
                     <Volume2 className="w-3.5 h-3.5" />
-                    <span>Click {metronome ? 'On' : 'Off'}</span>
+                    <span>Metro {metronome ? 'On' : 'Off'}</span>
                   </button>
                   <button
                     onClick={() => {
@@ -1052,6 +1065,23 @@ export const TransportBar: React.FC<TransportBarProps> = ({ store }) => {
                     <span>Perform Pads</span>
                   </button>
                 </div>
+                <label className="flex items-center gap-3 rounded-md border border-[#2E3342] bg-[#181B22] px-3 py-2 text-xs text-[#9AA1B2]">
+                  <Volume2 className="w-3.5 h-3.5 shrink-0" />
+                  <span className="w-20 shrink-0">Metro volume</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.01}
+                    value={metronomeVolume}
+                    onChange={(e) => setMetronomeVolume(Number(e.target.value))}
+                    aria-label="Metro volume"
+                    className="flex-1 jb-slider"
+                  />
+                  <span className="w-8 text-right font-mono tabular-nums text-[#E8EAF0]">
+                    {Math.round(metronomeVolume * 100)}%
+                  </span>
+                </label>
                 <div className="grid grid-cols-2 gap-2">
                   <button
                     onClick={undo}
